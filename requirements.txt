@@ -1,0 +1,25 @@
+# Core training / evaluation.
+torch>=2.5
+torchvision>=0.20
+numpy>=1.26,<2
+einops>=0.8
+opencv-python-headless>=4.10
+tensorboard>=2.10
+scipy>=1.9
+tqdm
+
+# FID / Inception Score. Fork of torch-fidelity with the reference-stats path JiT uses.
+git+https://github.com/LTH14/torch-fidelity.git@master
+
+# Analysis figures (eval_*.py import matplotlib lazily).
+matplotlib>=3.7
+
+# Optional: experiment tracking. Training runs fine without it — main_jit.py skips
+# wandb entirely when --wandb_project is empty.
+wandb
+
+# Optional: only for scripts/data/prepare_imagenet_val.sh, which pulls the ImageNet
+# val split from HuggingFace.
+datasets
+huggingface_hub
+Pillow

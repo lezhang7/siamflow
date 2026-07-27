@@ -1,0 +1,21 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*.so
+
+# Local data and run artifacts
+data/
+imagenet/
+output/
+ckpts/
+freq_out/
+*.pth
+events.out.tfevents.*
+wandb/
+
+# Secrets — never commit
+.hf_token
+.wandb.yaml
+
+# OS cruft
+.DS_Store

@@ -1,0 +1,22 @@
+name: siamflow
+channels:
+  - pytorch
+  - nvidia
+  - defaults
+dependencies:
+  - python=3.12
+  - pip
+  - pytorch-cuda=12.4
+  - pytorch=2.5.1
+  - torchvision=0.20.1
+  - pip:
+    - numpy==1.26.4
+    - opencv-python-headless==4.11.0.86
+    - timm==0.9.12
+    - tensorboard==2.19.0
+    - scipy==1.14.1
+    - einops==0.8.1
+    - matplotlib==3.9.2
+    - tqdm
+    - wandb
+    - git+https://github.com/LTH14/torch-fidelity.git@master
