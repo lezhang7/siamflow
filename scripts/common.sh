@@ -18,6 +18,8 @@
 #   MASTER_ADDR     rendezvous host                           default 127.0.0.1
 #   MASTER_PORT     rendezvous port                           default 29500
 #   WANDB_PROJECT   set non-empty to enable wandb logging     default "" (disabled)
+#   EPOCHS          override a launcher's epoch count; handy
+#                   for a short smoke test before a full run   default per-launcher
 #   HF_CACHE_DIR    HuggingFace download cache for the val
 #                   split (~6 GB); only read by
 #                   scripts/data/prepare_imagenet_val.sh      default under $HF_HOME

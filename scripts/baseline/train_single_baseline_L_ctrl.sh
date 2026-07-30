@@ -18,7 +18,7 @@ torchrun \
     --P_mean -0.8 --P_std 0.8 \
     --img_size 256 --noise_scale 1.0 \
     --batch_size 128 --blr 5e-5 \
-    --epochs 600 --warmup_epochs 5 \
+    --epochs ${EPOCHS:-600} --warmup_epochs 5 \
     --grad_clip 1.0 \
     --gen_bsz 2048 --num_images 50000 \
     --cfg 2.4 --interval_min 0.1 --interval_max 1.0 \

@@ -96,6 +96,46 @@ DATA_PATH=/data/imagenet bash scripts/data/prepare_imagenet_val.sh
 Precomputed FID reference statistics for ImageNet 256×256 and 512×512 ship in `fid_stats/`.
 `prepare_ref.py` regenerates them from a reference image folder.
 
+## Quickstart
+
+Four commands from a clean clone to the headline run. Needs one 8-GPU node
+(H100/H200 80 GB) and ImageNet.
+
+```bash
+# 1. environment
+git clone https://github.com/lezhang7/siamflow.git && cd siamflow
+conda env create -f environment.yaml && conda activate siamflow
+
+# 2. point at ImageNet (must already be train/<wnid>/*.JPEG)
+export DATA_PATH=/path/to/imagenet
+export OUTPUT_ROOT=/scratch/siamflow          # where checkpoints and samples land
+
+# 3. sanity check: 2 epochs, small sample count, ~20 min
+EPOCHS=2 bash scripts/xts/train_single_xts_L_4to18_irepa.sh
+
+# 4. the real run: 600 epochs, ~5 days on 8xH100
+bash scripts/xts/train_single_xts_L_4to18_irepa.sh
+```
+
+Step 3 is not a separate script — the launchers read `EPOCHS` and every other knob from
+the environment, so any variable in the table below can be overridden inline. Use it to
+confirm the data path, the GPU count and the FID pipeline all work before committing five
+days of compute.
+
+To watch a run, set `WANDB_PROJECT`; leave it empty and wandb is skipped entirely:
+
+```bash
+WANDB_PROJECT=siamflow bash scripts/xts/train_single_xts_L_4to18_irepa.sh
+```
+
+Fewer than 8 GPUs: set `NPROC_PER_NODE`. Note that the effective batch is
+`batch_size * NPROC_PER_NODE`, so the learning rate no longer matches the reported recipe
+and FID will differ.
+
+```bash
+NPROC_PER_NODE=4 bash scripts/xts/train_single_xts_L_4to18_irepa.sh
+```
+
 ## Training
 
 Every launcher under `scripts/` sources `scripts/common.sh`, which reads its configuration
@@ -109,6 +149,7 @@ root** — they reference `main_jit.py` and the `scripts/` tree by relative path
 | `NPROC_PER_NODE` | `8` | GPUs per node |
 | `NNODES`, `NODE_RANK`, `MASTER_ADDR`, `MASTER_PORT` | `1`, `0`, `127.0.0.1`, `29500` | multi-node rendezvous |
 | `WANDB_PROJECT` | *empty* | set non-empty to enable wandb; empty disables it entirely |
+| `EPOCHS` | per-launcher (600 for the L/16 runs) | override the epoch count; use a small value for a smoke test |
 | `HF_CACHE_DIR` | under `$HF_HOME` | HuggingFace download cache for the val split (~6 GB); read only by `scripts/data/prepare_imagenet_val.sh` |
 
 The headline run — SiamFlow-L/16, FID 2.13, one 8-GPU node, 600 epochs:
@@ -128,6 +169,58 @@ DATA_PATH=/data/imagenet OUTPUT_ROOT=/scratch/siamflow \
 Launchers resume in place: `--resume` points at the same `$OUTPUT_DIR` the run writes to,
 so re-invoking one picks up from `checkpoint-last.pth`. `--online_eval` computes FID
 periodically during training.
+
+### What a run writes
+
+```
+$OUTPUT_ROOT/<run-name>/
+  checkpoint-last.pth        weights + optimizer + both EMA copies; --resume reads this
+  exp_log.jsonl              per-step diagnostics (rank 0)
+  events.out.tfevents.*      tensorboard
+  wandb_run_id.txt           stable id so a resumed run continues the same wandb run
+  <method>-steps.../         50k samples for the FID pass; deleted once FID is computed
+```
+
+FID is evaluated every 40 epochs by default (`--eval_freq`), so a 600-epoch run gives 16
+points. Sampling uses the first EMA copy, not the live weights.
+
+### Checking a run is healthy
+
+The first evaluation lands at epoch 0 and is meaningless (FID in the hundreds). What to
+look at instead, on the first few hundred steps:
+
+| Signal | Healthy | What it means if not |
+|---|---|---|
+| `fm_loss` | decreasing | the flow-matching objective itself is broken |
+| `ssl_loss` | present and negative, drifting toward $-1$ | $-1$ is perfect cosine alignment; a flat value means the head is not learning |
+| `p_s_std` | order $1$ | collapsing toward $0.01$ is the BYOL/SimSiam degenerate solution — the projection has gone constant |
+| `proj_eff_rank` | well above 1 | the projection has collapsed to a low-dimensional subspace |
+
+`p_s_std` is the one to watch. On the stop-gradient path something has to prevent the
+degenerate constant solution, since there is no momentum encoder and no negatives. In an
+early configuration without the projector's normalization, dropping the VICReg variance
+term collapsed FID from 2.18 to 5.02. The final head has both spatial-norm and a trailing
+LayerNorm, which is why `--cross_timestep_lambda_var 0` only costs 0.02 there — but a run
+whose `p_s_std` falls to ~0.01 has collapsed regardless and will not recover.
+
+For the Self-Flow arms there is one more: `tau_marginal_mean` should sit at ≈0.331, the
+same as the baseline's mean timestep. A different value means the dual-timestep
+construction has shifted the noise distribution the generator trains on, which would make
+any FID comparison against SiamFlow uninterpretable.
+
+### Out of memory
+
+The L/16 configuration runs at roughly 76 GB of 79 GB. If a variant adds a second
+alignment head or an EMA teacher it will not fit; pass `--grad_checkpointing` (recomputes
+block activations in the backward pass, bitwise-identical here since dropout is 0, ~20–30%
+slower). If that is still not enough:
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True bash scripts/...
+```
+
+Reducing `--batch_size` also works but changes the effective batch and therefore the
+learning-rate recipe, so the resulting FID is no longer comparable to the reported numbers.
 
 ### Calling `main_jit.py` directly
 
@@ -274,6 +367,14 @@ variant, not Self-Flow.
 Implementation: `denoiser.py` → `_forward_selfflow_rep`, enabled by `--use_selfflow`
 together with `--selfflow_lambda_rep > 0` (the alignment head comes from the
 `--cross_timestep_*` flags, so the two methods are parameter-matched).
+
+```bash
+export DATA_PATH=/path/to/imagenet OUTPUT_ROOT=/scratch/siamflow
+
+bash scripts/selfflow/train_single_selfflow_full_L_sg.sh     # stop-grad teacher
+bash scripts/selfflow/train_single_selfflow_full_L_ema.sh    # EMA teacher (paper's)
+bash scripts/selfflow/train_single_siam_plus_mask_L.sh       # SiamFlow + masked view
+```
 
 **Convention note.** Self-Flow uses `x_t = (1-t)x_0 + t x_1`, so `t=1` is pure noise and
 its teacher takes `tau_min = min(t,s)`. JiT uses `z = t x_0 + (1-t) e`, so `t=1` is clean
