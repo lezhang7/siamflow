@@ -215,7 +215,8 @@ run; the filename says what it is.
 | Directory | Contents |
 |---|---|
 | `scripts/baseline/` | unmodified JiT baselines, single- and multi-node |
-| `scripts/xts/` | cross-timestep self-alignment — **the SiamFlow method** and its full ablation grid (layer pairs, iREPA head decomposition, noise/gap/teacher/collapse controls, JEPA and class-token variants) |
+| `scripts/xts/` | cross-timestep self-alignment — **the SiamFlow method** and its full ablation grid (layer pairs, iREPA head decomposition, noise/gap/teacher/collapse controls, multi-layer alignment, JEPA and class-token variants) |
+| `scripts/selfflow/` | Self-Flow ported to pixel-space JiT, as a competing encoder-free baseline (see below) |
 | `scripts/analysis/` | the six eval-only analyses (see below) |
 | `scripts/data/` | ImageNet val preparation |
 
@@ -225,12 +226,90 @@ the baseline; do not start from them.
 | Directory | Direction | Outcome |
 |---|---|---|
 | `scripts/asymflow/` | asymmetric frequency-scheduled flow, v1–v7 | all below baseline |
-| `scripts/blurring/`, `scripts/selfflow/` | frequency masking / Self-Flow-style per-token noise | no gain |
+| `scripts/blurring/` | learned frequency-mask forward process | no gain |
 | `scripts/cflb/` | deferred class injection at block 16 | much worse — early class conditioning is load-bearing |
 | `scripts/ssl/` | in-model DINO, representation conditioning | far below baseline |
 | `scripts/fid/` | dispersive loss, ΔFM, and other encoder-free regularizers | no gain |
 | `scripts/ret/` | reference-tempered guidance (RET / RET-C / RET-S) | at or below baseline |
 | `scripts/smp/` | sampler-side manifold pull (SMP-v2) | no gain |
+
+## Comparisons still in flight
+
+Two encoder-free directions are implemented and launched but not yet resolved. Their
+numbers are not in the tables above, and the code is here so the comparison is
+reproducible rather than asserted.
+
+### Self-Flow on pixel-space JiT
+
+[Self-Flow](https://bfl.ai/research/self-flow) (Chefer et al., 2026) is the closest
+published encoder-free method: it also aligns a generator's own features across noise
+levels with no external model. It differs from SiamFlow in how the two views are built.
+Self-Flow applies *Dual-Timestep Scheduling* — a subset of patch tokens is noised at a
+second, independent timestep on the same forward — and aligns the resulting mixed view to
+a uniformly-noised cleaner view. SiamFlow instead noises the whole image twice at two
+timesteps with independent noise. The paper reports latent-space SiT-XL/2; this is a
+pixel-space JiT port.
+
+| Launcher | Arm |
+|---|---|
+| `scripts/selfflow/train_single_selfflow_full_L_sg.sh` | full Self-Flow, stop-gradient teacher |
+| `scripts/selfflow/train_single_selfflow_full_L_ema.sh` | full Self-Flow, EMA teacher (the paper's choice, decay 0.9999) |
+| `scripts/selfflow/train_single_siam_plus_mask_L.sh` | SiamFlow with only the student view swapped for the dual-timestep one |
+| `scripts/selfflow/train_single_selfflow_L_r{25,50}.sh` | Dual-Timestep Scheduling alone, no alignment term |
+
+Both teachers are run because the paper's EMA choice is the one that does *worse* on this
+backbone in our own ablation (2.51 vs 2.18 for stop-gradient, §`tab:abl_teacher`); running
+only the paper's setting would hand the competitor a configuration we already know is bad
+here. The better of the two is the number to quote.
+
+Three deliberate deviations, each of which *favors* Self-Flow and should be stated when the
+comparison is reported: it gets our conv-projector and spatial-norm head (worth 2.18→2.13)
+and our VICReg guard, neither of which the paper uses; and it gets our tuned 4→18 layer
+pair rather than the paper's 0.3D→0.7D (7→17 at depth 24). One deviation goes the other
+way and is off by default: Self-Flow's Eq. 5 shares a single noise draw between the two
+views, which leaves the unmasked majority of tokens bit-identical across them;
+`--selfflow_indep_noise` switches to an independent draw, and results with that flag are a
+variant, not Self-Flow.
+
+Implementation: `denoiser.py` → `_forward_selfflow_rep`, enabled by `--use_selfflow`
+together with `--selfflow_lambda_rep > 0` (the alignment head comes from the
+`--cross_timestep_*` flags, so the two methods are parameter-matched).
+
+**Convention note.** Self-Flow uses `x_t = (1-t)x_0 + t x_1`, so `t=1` is pure noise and
+its teacher takes `tau_min = min(t,s)`. JiT uses `z = t x_0 + (1-t) e`, so `t=1` is clean
+and the teacher must take `max`. Getting this backwards makes the teacher *noisier* than
+the student and silently defeats the method without raising an error.
+
+### Multi-layer alignment
+
+The layer sweep separates the two alignment axes. Holding the teacher at block 18 and
+sweeping the student block spans 0.21 FID; holding the student at block 4 and sweeping the
+teacher spans 0.04. The student depth is the consequential axis, so a multi-layer variant
+should spread over the student side and hold the teacher fixed:
+
+```bash
+bash scripts/xts/train_single_xts_L_multi_46to18_irepa.sh    # {4,6}   -> 18
+bash scripts/xts/train_single_xts_L_multi_468to18_irepa.sh   # {4,6,8} -> 18
+```
+
+Each pair gets its own head and the per-pair losses are averaged, so `lambda_ssl` keeps its
+single-pair scale. One extra projector per pair, no extra forward pass. Read the two
+together: if `{4,6}` helps and `{4,6,8}` does not, the gain saturates and block 8 (the
+weakest of the three on its own) is diluting the average.
+
+Implementation: `denoiser.py` → `_forward_cross_timestep_multilayer`, enabled by
+`--cross_timestep_align_layers 4,6 --cross_timestep_align_layers_teacher 18,18`.
+`scripts/xts/train_single_xts_L_multi_4_6to18_20.sh` is an earlier variant that spreads over
+both axes and uses the older MLP head; it is not matched to the 2.13 configuration.
+
+### Memory
+
+The 2.13 configuration already sits at roughly 76 GB of 79 GB on an H100. Adding a second
+alignment head, or an EMA teacher (a full backbone copy), overflows it. The three launchers
+that do so pass `--grad_checkpointing`, which recomputes block activations in the backward
+pass. With `attn_dropout` and `proj_dropout` at 0 there is no randomness inside a block, so
+recompute is bitwise-identical and the batch size — and therefore comparability with 2.13 —
+is unchanged. The cost is roughly 20–30% slower training.
 
 ## Analysis
 

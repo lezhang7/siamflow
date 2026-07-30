@@ -188,7 +188,8 @@ def get_args_parser():
     parser.add_argument('--cross_timestep_pred_hidden', type=int, default=0,
                         help='Predictor MLP hidden width. 0 -> match backbone hidden_size.')
 
-    # Cross-timestep ablation flags. Defaults preserve our v0 setting.
+    # Cross-timestep ablation flags (correspond to §11 ablation matrix in
+    # notes_jit_ssl_cross_timestep.md). Defaults preserve our v0 setting.
     parser.add_argument('--cross_timestep_shared_noise', action='store_true',
                         help='[A3] Use ε_t = ε_s instead of independent noise — places teacher '
                              'and student on the same forward trajectory (SRA-style). Default off.')
@@ -414,12 +415,37 @@ def get_args_parser():
     # (Self-Flow masking ~doubles SRA's gain). Sampling unchanged. No new parameters.
     parser.add_argument('--use_selfflow', action='store_true',
                         help='Enable Self-Flow heterogeneous per-token noise (dual-timestep) on a '
-                             'single FM forward. Mutually exclusive with the other SSL/asymflow modes.')
+                             'single FM forward. Alone this is Dual-Timestep Scheduling only '
+                             '(Self-Flow Fig. 2b); add --selfflow_lambda_rep for the full method.')
     parser.add_argument('--selfflow_mask_ratio', type=float, default=0.5,
-                        help='Fraction of patch tokens noised at the noisier per-token timestep.')
+                        help='Fraction of patch tokens noised at the noisier per-token timestep. '
+                             'Self-Flow uses R_M=0.25 for images (paper A.3); R_M<=0.5 required.')
     parser.add_argument('--selfflow_indep_t', action='store_true',
                         help='Draw the masked-token timestep independently (~training dist) instead '
-                             'of forcing it strictly noisier than the base t (default: noisier).')
+                             'of forcing it strictly noisier than the base t (default: noisier). '
+                             'Ignored when --selfflow_lambda_rep > 0 (the full method always draws '
+                             'two independent timesteps per the paper).')
+    parser.add_argument('--selfflow_lambda_rep', type=float, default=0.0,
+                        help='Weight gamma on the Self-Flow representation-alignment loss L_rep '
+                             '(paper Eq. 6/7; paper uses gamma=0.8). >0 switches on the FULL '
+                             'Self-Flow forward: the student sees the mixed dual-timestep input and '
+                             'aligns to the same network on the UNIFORMLY-noised cleaner view. '
+                             'Requires --use_cross_timestep, whose align-layer / projector / teacher '
+                             'flags configure the shared alignment head. 0 = Dual-Timestep only.')
+    parser.add_argument('--selfflow_indep_noise', action='store_true',
+                        help='Draw the teacher view its OWN noise instead of reusing the student '
+                             "draw. Self-Flow Eq. 5 shares one x_1 across both views, so on the "
+                             '1-R_M unmasked majority the two inputs are bit-identical and the '
+                             'alignment there is satisfiable without reading image content; our '
+                             'shared-vs-independent ablation measured that shortcut (2.36 vs 2.18). '
+                             'Default OFF = paper-faithful. Turn ON only for the variant arm.')
+    parser.add_argument('--selfflow_siam_gap', action='store_true',
+                        help="Pair the two timesteps SiamFlow-style (draw t_s, then the teacher at "
+                             "t_s + U*(1-t_s), capped by --cross_timestep_t_gap_max) instead of "
+                             "Self-Flow's two independent draws, while keeping the dual-timestep "
+                             'per-token student view. This is the "masking stacked onto SiamFlow" '
+                             'arm: it isolates the view construction from the timestep pairing. '
+                             'Only meaningful with --selfflow_lambda_rep > 0.')
 
     # RET — Reference-Entropy Tilting (2026-06-19). Training-time only. The NULL
     # (label-dropped / unconditional) branch regresses to a deliberately
