@@ -47,7 +47,8 @@ class CrossTimestepHead(nn.Module):
 
     def __init__(self, embed_dim, proj_dim, proj_hidden, pred_hidden, t_emb_dim=256,
                  conv_proj=False, spatial_norm=False, grid_size=None,
-                 conv_kernel=3, no_predictor=False, shuffle_tokens=False):
+                 conv_kernel=3, no_predictor=False, shuffle_tokens=False,
+                 snorm_mode='full'):
         super().__init__()
         # Projector ends with LayerNorm to bound output magnitude. Without this,
         # the projector weights drift freely under cosine-only alignment (cosine
@@ -66,6 +67,18 @@ class CrossTimestepHead(nn.Module):
         self.conv_proj = conv_proj
         self.spatial_norm = spatial_norm
         self.grid_size = grid_size
+        # snorm_mode decomposes what spatial_norm does, so that "it works" can be
+        # attributed to one of the things it changes instead of all of them at once.
+        # Standardizing per channel across the N tokens does three things together:
+        # it subtracts each channel's spatial mean, it rescales each channel
+        # separately, and by rescaling channels differently it rotates the target.
+        #   full        both, i.e. the behaviour every published run of this project used
+        #   scale       per-channel divide only, no centring
+        #   center      per-channel subtract only, no rescale
+        #   globalscale one scalar divisor for the whole map, so the scale changes and
+        #               the per-channel geometry does not
+        assert snorm_mode in ('full', 'scale', 'center', 'globalscale'), snorm_mode
+        self.snorm_mode = snorm_mode
         # SPATIAL-LOCALITY CONTROL (Path C falsifier): when shuffle_tokens=True,
         # project() applies a FIXED random permutation of the N spatial tokens BEFORE
         # the conv projector. The SAME permutation is used for the student and the
@@ -136,9 +149,20 @@ class CrossTimestepHead(nn.Module):
             # std is clamped (and computed in fp32) so a near-constant channel cannot
             # blow up the alignment target regardless of upstream dtype.
             p = p.float()
-            mean = p.mean(dim=1, keepdim=True)
-            std = p.std(dim=1, keepdim=True).clamp_min(1e-4)
-            p = (p - mean) / std
+            if self.snorm_mode == 'globalscale':
+                # one scalar per sample over (N, C): changes the magnitude and leaves
+                # the relative geometry of the channels untouched.
+                std = p.reshape(p.size(0), -1).std(dim=1).clamp_min(1e-4)
+                p = p / std.view(-1, 1, 1)
+            else:
+                mean = p.mean(dim=1, keepdim=True)
+                std = p.std(dim=1, keepdim=True).clamp_min(1e-4)
+                if self.snorm_mode == 'full':
+                    p = (p - mean) / std
+                elif self.snorm_mode == 'scale':
+                    p = p / std
+                else:                                    # 'center'
+                    p = p - mean
         return p
 
     def predict(self, p_s, t_s_scalar, t_t_scalar):
@@ -155,16 +179,40 @@ class CrossTimestepHead(nn.Module):
         return self.predictor(x)
 
 
-def cross_timestep_alignment_loss(q_s, p_t):
+def cross_timestep_alignment_loss(q_s, p_t, sample_mask=None, grad_unscale=False):
     """Per-token negative cosine similarity between predictor output q_s and
     (stop-grad) teacher projection p_t.
 
     The .detach() on p_t is belt-and-suspenders — the engine already wraps the
     teacher forward in no_grad, so p_t carries no graph either way.
+
+    sample_mask: (B,) bool or None. When given, only those ROWS contribute, and the
+    result is their MEAN (not a sum over the batch) — so the per-contributing-row
+    gradient scale is the same as in the unmasked case and the caller's loss weight
+    keeps its meaning. Used by the i.i.d.-pair timestep modes, which draw t_s and t_t
+    from the SAME p(t) and then keep only the rows ordered the wanted way.
+    None -> identical to the original unmasked behaviour.
+
+    grad_unscale: removes the 1/||q_s|| factor from this term's gradient, so that its
+    effective weight is the coefficient in front of it rather than that coefficient
+    divided by the projection scale. Implemented by multiplying each token's loss by
+    its own DETACHED ||q_s||.
+
+    Why multiplying and not normalizing q_s: a cosine is degree-0 homogeneous in q_s,
+    so its gradient is necessarily degree -1 homogeneous, and dividing q_s by a
+    detached scalar c leaves ||dL/dq_s|| at sin(theta)/||q_s|| unchanged — the chain
+    rule puts the 1/c straight back. Multiplying the loss by detached ||q_s|| is what
+    actually cancels the factor and leaves ||dL/dq_s|| = sin(theta).
     """
     q = F.normalize(q_s, dim=-1, eps=1e-6)
     t = F.normalize(p_t.detach(), dim=-1, eps=1e-6)
-    return -(q * t).sum(dim=-1).mean()
+    per_token = -(q * t).sum(dim=-1)                       # (B, N)
+    if grad_unscale:
+        per_token = per_token * q_s.detach().norm(dim=-1)  # (B, N), scale-free gradient
+    if sample_mask is None:
+        return per_token.mean()
+    m = sample_mask.to(per_token.dtype)                    # (B,)
+    return (per_token.mean(dim=1) * m).sum() / m.sum().clamp_min(1.0)
 
 
 def vicreg_variance_loss(features, gamma=1.0, eps=1e-4):

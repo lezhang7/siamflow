@@ -46,20 +46,27 @@ def main():
                    help='Only used for the HF path (re-encode PIL -> JPEG).')
     p.add_argument('--num_workers', type=int, default=8,
                    help='HF-path parallel save threads.')
+    p.add_argument('--no_train', action='store_true',
+                   help='No train/ tree: take the class list from HF classes.py, which must be in '
+                        'sorted wnid order so that ImageFolder indices match those of train/.')
     p.add_argument('--force', action='store_true',
                    help='Re-extract even if val/ already has 40K+ images.')
     args = p.parse_args()
 
     train_dir = os.path.join(args.data_path, 'train')
     val_dir = os.path.join(args.data_path, 'val')
-    if not os.path.isdir(train_dir):
-        sys.exit(f"[prep] train dir not found: {train_dir}")
-
-    wnids = sorted(d for d in os.listdir(train_dir)
-                   if os.path.isdir(os.path.join(train_dir, d)))
-    if len(wnids) != 1000:
-        sys.exit(f"[prep] expected 1000 train class folders, found {len(wnids)} at {train_dir}")
-    print(f"[prep] {len(wnids)} train classes detected")
+    if args.no_train:
+        if args.tar_path:
+            sys.exit("[prep] --no_train is only supported with the HuggingFace backend")
+        wnids = None
+    else:
+        if not os.path.isdir(train_dir):
+            sys.exit(f"[prep] train dir not found: {train_dir}")
+        wnids = sorted(d for d in os.listdir(train_dir)
+                       if os.path.isdir(os.path.join(train_dir, d)))
+        if len(wnids) != 1000:
+            sys.exit(f"[prep] expected 1000 train class folders, found {len(wnids)} at {train_dir}")
+        print(f"[prep] {len(wnids)} train classes detected")
 
     if not args.force and _count_images(val_dir) >= 40000:
         print(f"[prep] val/ already populated; skipping (use --force to re-extract)")
@@ -75,7 +82,7 @@ def main():
         shutil.rmtree(val_dir)
 
     os.makedirs(val_dir, exist_ok=True)
-    for wnid in wnids:
+    for wnid in wnids or []:
         os.makedirs(os.path.join(val_dir, wnid), exist_ok=True)
 
     try:
@@ -223,6 +230,26 @@ def _from_huggingface(val_dir, wnids, args):
     # find it in the cache, we use it directly. Otherwise we fall back to the
     # convention (alphabetical wnid sort) with a warning.
     canonical_wnids = _load_canonical_wnids(hf_cache=args.hf_cache_dir)
+    if canonical_wnids is None and os.path.isfile(os.path.join(local_repo, 'classes.py')):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "imagenet_classes", os.path.join(local_repo, 'classes.py'))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        canonical_wnids = list(mod.IMAGENET2012_CLASSES.keys())
+        print(f"[prep] loaded canonical wnid order from {local_repo}/classes.py")
+    if wnids is None:
+        # --no_train: classes.py is the only class list, and ImageFolder sorts folder names, so
+        # the val indices equal the train indices only if classes.py is already sorted.
+        if canonical_wnids is None:
+            sys.exit("[prep] FATAL: --no_train needs classes.py from the HF snapshot; not found")
+        if canonical_wnids != sorted(canonical_wnids):
+            sys.exit("[prep] FATAL: classes.py is not in sorted wnid order; val indices would "
+                     "differ from train indices")
+        wnids = canonical_wnids
+        for wnid in wnids:
+            os.makedirs(os.path.join(val_dir, wnid), exist_ok=True)
+        print("[prep] --no_train: 1000 classes from classes.py (sorted order verified)")
     if canonical_wnids is None:
         print("[prep] WARNING: classes.py not found in HF cache;")
         print("[prep]          falling back to alphabetical wnid sort assumption")

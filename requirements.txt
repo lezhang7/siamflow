@@ -23,3 +23,6 @@ wandb
 datasets
 huggingface_hub
 Pillow
+
+# Optional: only for --use_latent (the latent-space control in util/latent_vae.py).
+diffusers

@@ -30,6 +30,24 @@ def get_args_parser():
     parser.add_argument('--model', default='JiT-B/16', type=str, metavar='MODEL',
                         help='Name of the model to train')
     parser.add_argument('--img_size', default=256, type=int, help='Image size')
+    # --- latent-space control ---------------------------------------------------------------
+    # Swaps the INPUT SPACE and nothing else, so that the paper's teacher claim (a lagged-copy
+    # teacher costs FID in pixel space, and pays in latent space) can be measured as a 2x2 in
+    # one codebase instead of being read across two papers. --img_size stays the IMAGE
+    # resolution: it drives the crop and selects the FID statistics file, and the network's own
+    # input grid is derived from it (img_size/8). Pair with --model JiT-L/2 so the token count
+    # matches the pixel twin's. See util/latent_vae.py for what is and is not held fixed.
+    parser.add_argument('--use_latent', action='store_true',
+                        help='Train on frozen SD-VAE latents instead of pixels (control experiment)')
+    parser.add_argument('--vae_path', default='stabilityai/sd-vae-ft-ema', type=str,
+                        help='VAE used by --use_latent')
+    parser.add_argument('--vae_chunk', default=32, type=int,
+                        help='Batch chunk for the VAE decode at eval. Sampling runs at '
+                             '--gen_bsz (2048) and the decoder is widest at 256 channels x '
+                             '128x128, so an un-chunked call needs a single 17 GB allocation '
+                             'and OOMs. Peak scales linearly in this value; decode is a '
+                             'negligible share of eval wall-clock, so there is no reason to '
+                             'raise it.')
     parser.add_argument('--attn_dropout', type=float, default=0.0, help='Attention dropout rate')
     parser.add_argument('--proj_dropout', type=float, default=0.0, help='Projection dropout rate')
     parser.add_argument('--grad_checkpointing', action='store_true',
@@ -188,8 +206,7 @@ def get_args_parser():
     parser.add_argument('--cross_timestep_pred_hidden', type=int, default=0,
                         help='Predictor MLP hidden width. 0 -> match backbone hidden_size.')
 
-    # Cross-timestep ablation flags (correspond to §11 ablation matrix in
-    # notes_jit_ssl_cross_timestep.md). Defaults preserve our v0 setting.
+    # Cross-timestep ablation flags. Defaults preserve our v0 setting.
     parser.add_argument('--cross_timestep_shared_noise', action='store_true',
                         help='[A3] Use ε_t = ε_s instead of independent noise — places teacher '
                              'and student on the same forward trajectory (SRA-style). Default off.')
@@ -233,6 +250,18 @@ def get_args_parser():
     parser.add_argument('--cross_timestep_align_layers_teacher', type=str, default='',
                         help='[Path B] Comma-separated teacher layers paired 1:1 with the student '
                              'layers, e.g. "18,20". Empty -> mirror the student layers.')
+    parser.add_argument('--cross_timestep_ml_share_head', action='store_true',
+                        help='[Path B control] Route EVERY layer pair through ONE shared head '
+                             'instead of one head per pair. Adds a second student depth at ZERO '
+                             'extra parameters — the complement of the duplicate-pair control '
+                             '("6,6"), which adds parameters at zero extra depth. Off = one head '
+                             'per pair (byte-identical to before, same init-RNG consumption).')
+    parser.add_argument('--cross_timestep_ml_sample_k', type=int, default=0,
+                        help='[Path B] Use only this many of the K pairs per step, round-robin '
+                             '(stochastic deep supervision). Gives depth COVERAGE without '
+                             'inflating the total auxiliary dose and without diluting the '
+                             'per-site dose. 0 = off (all pairs every step, byte-identical). '
+                             'The index is a rank-invariant step counter, never torch.rand.')
 
     # Path C — iREPA conv-projector + spatial-norm on the SSL head (2026-06-18).
     # iREPA (ICLR 2026): spatial structure (not semantics) drives REPA. Replace the
@@ -250,6 +279,56 @@ def get_args_parser():
     parser.add_argument('--cross_timestep_no_predictor', action='store_true',
                         help='[T0-3b] SimSiam ablation: drop the predictor — align the student '
                              'projection directly to the stop-grad teacher projection.')
+    # Decomposition of the standardization device. Standardizing per channel across the
+    # N tokens does three things at once: subtracts each channel's spatial mean,
+    # rescales each channel separately, and thereby rotates the target. These modes
+    # separate them so that "standardization works" can be attributed. 'full' is the
+    # behaviour every published run of this project used, so the default is a no-op.
+    parser.add_argument('--cross_timestep_snorm_mode', type=str, default='full',
+                        choices=['full', 'scale', 'center', 'globalscale'],
+                        help='What --cross_timestep_spatial_norm actually applies. full: '
+                             'per-channel centre and rescale (the published behaviour). scale: '
+                             'per-channel rescale only. center: per-channel centre only. '
+                             'globalscale: one scalar divisor per sample, so the magnitude '
+                             'changes and the per-channel geometry does not.')
+    # Removes the 1/||q_s|| factor from the alignment gradient so the auxiliary term's
+    # effective weight is lambda rather than lambda/||q_s||. Implemented by multiplying
+    # each token's loss by its own detached ||q_s||: a cosine is degree-0 homogeneous in
+    # q_s, so DIVIDING q_s by a detached scalar leaves the gradient norm unchanged and
+    # only multiplying the loss cancels the factor. The second spelling is accepted
+    # because launchers were written against it before the derivation was checked.
+    parser.add_argument('--cross_timestep_qs_grad_unscale', '--cross_timestep_qs_detach_scale',
+                        dest='cross_timestep_qs_grad_unscale', action='store_true',
+                        help='Cancel the 1/||q_s|| factor in the alignment gradient, making the '
+                             'auxiliary term\'s effective weight equal to its coefficient.')
+    # Diagnostic only. Logs ||p_s||, ||q_s|| and the ratio of the two losses' gradient
+    # norms, both taken with respect to the trunk feature where the auxiliary term
+    # enters, which is the quantity the paper's effective-weight argument is about.
+    parser.add_argument('--cross_timestep_log_grad_ratio', action='store_true',
+                        help='Log ||p_s||, ||q_s||, and ||grad L_align|| / ||grad L_FM|| measured '
+                             'at the aligned trunk feature. Costs two partial backward passes on '
+                             'the steps it runs.')
+    parser.add_argument('--cross_timestep_grad_log_every', type=int, default=500,
+                        help='Run the --cross_timestep_log_grad_ratio probe every N optimizer '
+                             'steps.')
+    parser.add_argument('--probe_no_update', action='store_true',
+                        help='Diagnostic pass: run the real forward and the probes but take NO '
+                             'optimizer step and no EMA update, so every probed minibatch is '
+                             'measured at the SAME student state. Without it a 32-minibatch probe '
+                             'sweep measures 32 different states, which confounds the comparison '
+                             'it is meant to make. The resulting weights are not a training '
+                             'result and must not be saved over a real checkpoint.')
+    parser.add_argument('--cross_timestep_probe_params', action='store_true',
+                        help='Extend the grad-ratio probe from the trunk feature to the TRUNK '
+                             'PARAMETERS that receive both losses, i.e. the blocks below the '
+                             'alignment layer, reported per block: the norm ratio and the COSINE '
+                             'between grad L_align and grad L_FM. Also, when a lagged teacher '
+                             'exists, recomputes the alignment against the OTHER target source at '
+                             'the same student state, same minibatch and the same teacher noise, '
+                             'so online and lagged targets are compared paired rather than across '
+                             'two training runs. Costs several partial backward passes on the '
+                             'steps it runs; intended for a short diagnostic run, not a 600-epoch '
+                             'one. Requires --cross_timestep_log_grad_ratio.')
     parser.add_argument('--cross_timestep_shuffle_tokens', action='store_true',
                         help='[Path C control] Apply a FIXED random permutation of the N spatial '
                              'tokens to BOTH student and teacher BEFORE the conv projector. The '
@@ -257,6 +336,51 @@ def get_args_parser():
                              'but the conv 3x3 neighborhoods become meaningless — destroys spatial '
                              'locality at unchanged conv parameter count. Proves the iREPA conv gain '
                              'comes from SPATIAL LOCALITY, not extra conv capacity.')
+    parser.add_argument('--cross_timestep_var_perslot', action='store_true',
+                        help='Use the PER-SLOT VICReg variance form on the token grid: std ACROSS '
+                             'THE BATCH at each (token, channel), instead of the default pooled std '
+                             'over all B*N tokens. The cosine alignment is saturated by any '
+                             'x0-INDEPENDENT projection direction field, including one that varies '
+                             'over the grid; the pooled form flattens (B, N) and cannot see that '
+                             'mode, the per-slot form forces every token position to vary across '
+                             'images. Default off => byte-identical to the reported runs.')
+    parser.add_argument('--cross_timestep_noise_rho', type=float, default=0.0,
+                        help='Correlation between the two views\' noise draws: '
+                             'eps_t = rho*eps_s + sqrt(1-rho^2)*xi. The marginal law of each '
+                             'view is the same for every rho, so the FM loss sees the same input '
+                             'distribution and only the joint law moves. 0.0 (default) = '
+                             'independent draws, byte-identical to the reported runs; 1.0 = one '
+                             'shared draw, the SRA / Self-Flow endpoint (equivalently '
+                             '--cross_timestep_shared_noise, which must not be combined with a '
+                             'positive rho). Logged back as noise_corr.')
+    parser.add_argument('--cross_timestep_pair_mode', type=str, default='cond',
+                        choices=['cond', 'iid_gate', 'iid_gate_rev'],
+                        help='How the student/teacher timestep PAIR is drawn. '
+                             "'cond' (default, = the 2.13 arm): t_s ~ p(t) then "
+                             't_t | t_s ~ U(t_s, 1) -- ordering holds on every row but the '
+                             'two roles carry DIFFERENT marginals (measured E[t_s]=0.331 vs '
+                             'E[t_t]=0.665), so the alignment target is drawn from a law the FM '
+                             'loss never trains on. '
+                             "'iid_gate': draw BOTH from p(t) independently, so each role's "
+                             'marginal is EXACTLY p(t), then apply L_rep only on the rows with '
+                             't_t > t_s (fires ~50%%, mean-normalized so lambda_ssl keeps its '
+                             'meaning). Equal marginals and a definite ordering cannot both hold '
+                             'unconditionally -- if X,Y share a marginal and Y>X a.s. then '
+                             'E[Y-X]>0 while E[Y]-E[X]=0 -- so this makes the ordering exact on '
+                             'exactly the rows the loss sees. The FM loss keeps all rows at '
+                             't_s ~ p(t), so the generative objective is untouched. '
+                             "'iid_gate_rev': gate on the OPPOSITE sign (teacher NOISIER). "
+                             'Direction control for iid_gate: same marginals, same |gap| law, '
+                             'same fire rate, only the sign of the information flow flips. '
+                             'Single-pair path only.')
+    parser.add_argument('--cross_timestep_t_t_max', type=float, default=1.0,
+                        help='Upper CAP on the TEACHER timestep t_t (1.0 = no cap, byte-identical). '
+                             '--cross_timestep_t_gap_max caps the GAP; this caps how clean the '
+                             'teacher may get. Bayes error is monotone in cleanliness at the INPUT, '
+                             'but the network\'s own features at t->1 are its least informative (the '
+                             'task degenerates to copying the input), so the useful teacher timestep '
+                             'is interior. Under the default schedule 16%% of draws land at t_t>0.9; '
+                             '--cross_timestep_t_t_max 0.9 removes them.')
 
     # JEPA-Flow (2026-06-03): masked-token global-inference auxiliary ADDED on top
     # of the xts cross-timestep cosine (requires --use_cross_timestep). Brings
@@ -409,10 +533,11 @@ def get_args_parser():
 
     # Path A — Self-Flow heterogeneous per-token noise (2026-06-18). A subset of patch
     # tokens is noised at a NOISIER per-token timestep on the SAME FM forward; the model
-    # is told each token's noise level (additive per-token t-embed) and the velocity
-    # target is per-token (= x - e), so no token loses its FM target (no starvation).
-    # The only lever with external evidence of beating the shared-trunk +0.1 ceiling
-    # (Self-Flow masking ~doubles SRA's gain). Sampling unchanged. No new parameters.
+    # is told each token's noise level through PER-TOKEN adaLN conditioning and the
+    # velocity target is per-token (= x - e), so no token loses its FM target (no
+    # starvation). The only lever with external evidence of beating the shared-trunk
+    # +0.1 ceiling (Self-Flow masking ~doubles SRA's gain). Sampling unchanged (a uniform
+    # τ makes per-token adaLN identical to the scalar-t path). No new parameters.
     parser.add_argument('--use_selfflow', action='store_true',
                         help='Enable Self-Flow heterogeneous per-token noise (dual-timestep) on a '
                              'single FM forward. Alone this is Dual-Timestep Scheduling only '
@@ -446,6 +571,48 @@ def get_args_parser():
                              'per-token student view. This is the "masking stacked onto SiamFlow" '
                              'arm: it isolates the view construction from the timestep pairing. '
                              'Only meaningful with --selfflow_lambda_rep > 0.')
+    # Reference-faithful L_rep head. Reproduces forever208/jit_test@JiT_self_flow
+    # (imagenet256_self_flow.sh), the configuration verified to train JiT+Self-Flow:
+    # plain 2-layer projector, cosine loss, EMA teacher, no VICReg, no predictor,
+    # layer pair from depth ratios. Mutually exclusive with --use_cross_timestep.
+    parser.add_argument('--selfflow_cond_only', action='store_true',
+                        help='[N1 mechanism probe] Uniform input at t_s, but STILL pass the '
+                             'heterogeneous per-token tau as conditioning. Isolates the per-token '
+                             'conditioning pathway. Interpretive limit: the conditioning is '
+                             'deliberately inconsistent with the input, so a NULL is informative '
+                             'and a loss is ambiguous. Default off.')
+    parser.add_argument('--selfflow_no_token_cond', action='store_true',
+                        help='[N2 mechanism probe] Heterogeneous per-token INPUT, but condition '
+                             'only on the per-sample t_s (no per-token tau). Isolates the input '
+                             'perturbation. Limit: the model must infer each level, so a loss can '
+                             'also be task ambiguity. Default off.')
+    parser.add_argument('--selfflow_homog_marginal', action='store_true',
+                        help='[N3 mechanism probe] Fully HOMOGENEOUS input and conditioning, but '
+                             'the per-sample timestep is drawn from the mask\'s tau marginal '
+                             '(the noisier t_m with probability selfflow_mask_ratio, else t_s). '
+                             'If this reproduces the masked arm, the mask has no heterogeneity '
+                             'mechanism and merely reweighted the timestep schedule. Cleanest of '
+                             'the three probes. Default off.')
+    parser.add_argument('--selfflow_paper_head', action='store_true',
+                        help='Use the reference implementation\'s L_rep head instead of our xts '
+                             'head: Linear-SiLU-Linear projector on the student, EMA teacher '
+                             'backbone, loss = 1 - cos, no VICReg / no predictor. Needs '
+                             '--selfflow_lambda_rep > 0 and must NOT be combined with '
+                             '--use_cross_timestep.')
+    parser.add_argument('--selfflow_student_layer_ratio', type=float, default=0.3,
+                        help='Student alignment layer as a FRACTION of depth (reference default '
+                             '0.3 -> block 4 of 12 on B/16, block 7 of 24 on L/16). '
+                             'Only used with --selfflow_paper_head.')
+    parser.add_argument('--selfflow_teacher_layer_ratio', type=float, default=0.7,
+                        help='Teacher alignment layer as a FRACTION of depth (reference default '
+                             '0.7 -> block 8 of 12 on B/16, block 17 of 24 on L/16). Forced to be '
+                             '> the student layer. Only used with --selfflow_paper_head.')
+    parser.add_argument('--selfflow_teacher_ema_decay', type=float, default=0.9999,
+                        help='EMA decay for the Self-Flow teacher backbone (paper A.3 / reference '
+                             'default 0.9999). Only used with --selfflow_paper_head.')
+    parser.add_argument('--selfflow_proj_hidden', type=int, default=0,
+                        help='Hidden width of the Self-Flow projector; 0 = hidden_size (reference '
+                             'default). Only used with --selfflow_paper_head.')
 
     # RET — Reference-Entropy Tilting (2026-06-19). Training-time only. The NULL
     # (label-dropped / unconditional) branch regresses to a deliberately
@@ -600,12 +767,42 @@ def get_args_parser():
                         help='CFG interval max')
     parser.add_argument('--num_images', default=50000, type=int,
                         help='Number of images to generate')
+    # CFG sweep (sampling-only). One process, one checkpoint load, N scored passes.
+    parser.add_argument('--cfg_sweep', default='', type=str,
+                        help='Comma-separated CFG points scored in ONE --evaluate_gen run. Each '
+                             'point is "scale", "scale:tmin" or "scale:tmin:tmax"; omitted fields '
+                             'fall back to --cfg/--interval_min/--interval_max. Every point is '
+                             'sampled from the SAME re-seeded RNG state, so the points are paired '
+                             '(identical initial noise per class) and differences are pure CFG. '
+                             'Ignored unless --evaluate_gen is set.')
+    parser.add_argument('--cfg_sweep_out', default='', type=str,
+                        help='Plain-text results table for --cfg_sweep, rewritten after every '
+                             'point so a partial run is still readable '
+                             '(default: {output_dir}/cfg_sweep_results.txt).')
+    parser.add_argument('--cfg_sweep_note', default='', type=str,
+                        help="Free text printed in the --cfg_sweep_out header, '|' = newline. "
+                             'Use it to say what each group of points is for.')
     parser.add_argument('--eval_freq', type=int, default=40,
                         help='Frequency (in epochs) for evaluation')
     parser.add_argument('--online_eval', action='store_true')
     parser.add_argument('--evaluate_gen', action='store_true')
     parser.add_argument('--gen_bsz', type=int, default=256,
                         help='Generation batch size')
+    # Quality evaluation beyond FID/IS. Both default to off, so every existing run is unaffected.
+    parser.add_argument('--eval_prc_ref', default='', type=str,
+                        help='Directory of REAL images to score precision/recall against. '
+                             'Precision/recall needs the reference set\'s features, which the '
+                             'mu/sigma in fid_stats/ cannot supply, so a folder is required; build '
+                             'one with prepare_ref.py --max_images 50000 --stratify. When set, FID '
+                             'is computed against this folder rather than the npz, so the FID it '
+                             'reports is not necessarily identical to the npz-based one.')
+    parser.add_argument('--eval_sample_classes', default='', type=str,
+                        help='Comma-separated class ids to keep generated images for, as a '
+                             'fixed-rule sample sheet. Declare them BEFORE the run: image index '
+                             'maps to class deterministically, so nothing here depends on looking '
+                             'at the outputs first.')
+    parser.add_argument('--eval_sample_per_class', default=4, type=int,
+                        help='Images kept per class in --eval_sample_classes.')
 
     # dataset
     parser.add_argument('--data_path', default='./data/imagenet', type=str,
@@ -641,10 +838,164 @@ def get_args_parser():
     return parser
 
 
+def parse_cfg_sweep(spec, args):
+    """Parse --cfg_sweep into an ordered list of (scale, tmin, tmax) points.
+
+    Accepted per-point forms: "scale", "scale:tmin", "scale:tmin:tmax". Omitted
+    fields fall back to --cfg / --interval_min / --interval_max, so "1.0" means
+    "no guidance at the default interval" and "3.0:0.2" means "scale 3.0, CFG
+    active on t in (0.2, interval_max)".
+    """
+    points = []
+    for raw in spec.split(','):
+        raw = raw.strip()
+        if not raw:
+            continue
+        fields = raw.split(':')
+        assert len(fields) <= 3, f"Bad --cfg_sweep point '{raw}': expected scale[:tmin[:tmax]]"
+        scale = float(fields[0])
+        tmin = float(fields[1]) if len(fields) > 1 and fields[1] != '' else args.interval_min
+        tmax = float(fields[2]) if len(fields) > 2 and fields[2] != '' else args.interval_max
+        assert 0.0 <= tmin < tmax <= 1.0, (
+            f"Bad --cfg_sweep point '{raw}': need 0 <= tmin < tmax <= 1, got ({tmin}, {tmax})")
+        point = (scale, tmin, tmax)
+        assert point not in points, (
+            f"Duplicate --cfg_sweep point {point}: evaluate() names its image folder by "
+            f"(cfg, interval), so duplicates would collide on disk.")
+        points.append(point)
+    assert points, "--cfg_sweep was set but parsed to zero points"
+    return points
+
+
+def write_cfg_sweep_table(path, points, results, args, header_lines=()):
+    """Rewrite the whole results txt from scratch (rank-0 only).
+
+    Called after every point, so the file is complete-as-of-now at all times and a
+    preempted or still-running sweep is readable. `results` maps a point index to
+    (fid, inception_score, seconds); missing indices print as PENDING.
+    """
+    done = [(p, results[i]) for i, p in enumerate(points) if i in results]
+    best = min(done, key=lambda r: r[1][0]) if done else None
+
+    lines = []
+    lines.append('=' * 78)
+    lines.append('CFG SWEEP — FID / Inception Score')
+    lines.append('=' * 78)
+    lines.extend(header_lines)
+    lines.append(f'sampler            : {args.sampling_method}, {args.num_sampling_steps} steps')
+    lines.append(f'images per point   : {args.num_images}  (resolution {args.img_size})')
+    lines.append(f'seed               : {args.seed} (re-seeded identically before every point → paired)')
+    lines.append(f'points done        : {len(done)}/{len(points)}')
+    lines.append('')
+    if best is not None:
+        b_point, (b_fid, b_is, _) = best
+        lines.append(f'BEST SO FAR        : FID {b_fid:.4f}   IS {b_is:.2f}   '
+                     f'at cfg {b_point[0]:g}, t in ({b_point[1]:g}, {b_point[2]:g})')
+        lines.append('')
+
+    # Table 1: sorted by cfg scale, then by interval — the curve to read.
+    lines.append('-' * 78)
+    lines.append('  cfg scale   cfg interval        FID        IS      minutes')
+    lines.append('-' * 78)
+    for point in sorted(points, key=lambda p: (p[0], p[1], p[2])):
+        i = points.index(point)
+        scale, tmin, tmax = point
+        label = 'off (cfg=1)' if scale == 1.0 else f'({tmin:g}, {tmax:g})'
+        if i in results:
+            fid, isc, secs = results[i]
+            mark = '  <-- best' if best is not None and point == best[0] else ''
+            lines.append(f'  {scale:9.2f}   {label:<16s} {fid:9.4f} {isc:9.2f} {secs / 60:11.1f}{mark}')
+        else:
+            lines.append(f'  {scale:9.2f}   {label:<16s} {"PENDING":>9s} {"-":>9s} {"-":>11s}')
+    lines.append('-' * 78)
+    lines.append('')
+
+    # Table 2: completion order — tells you what the sweep did, in the order it did it.
+    lines.append('completion order (front-loaded so a partial run already sketches the curve):')
+    for i, point in enumerate(points):
+        scale, tmin, tmax = point
+        status = (f'FID {results[i][0]:.4f}  IS {results[i][1]:.2f}'
+                  if i in results else 'pending')
+        lines.append(f'  {i + 1:2d}. cfg {scale:<5g} t in ({tmin:g}, {tmax:g})   {status}')
+    lines.append('=' * 78)
+    # Sentinel: the whole table is echoed to stdout after every point, so tooling can
+    # recover the latest copy from the task log if the artifact volume has not synced.
+    lines.append('end of table')
+
+    with open(path, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+        f.flush()
+        os.fsync(f.fileno())
+    return '\n'.join(lines)
+
+
 def main(args):
     misc.init_distributed_mode(args)
     print('Job directory:', os.path.dirname(os.path.realpath(__file__)))
     print("Arguments:\n{}".format(args).replace(', ', ',\n'))
+
+    # The gradient-ratio probe takes torch.autograd.grad twice with retain_graph=True on a graph
+    # that torch.compile has already built a backward for. With donated buffers on, that raises
+    # "This backward function was compiled with non-empty donated buffers which requires
+    # create_graph=False and retain_graph=False", the probe disables itself after one step, and the
+    # run burns its budget logging a single stale sample. Turning donated buffers off costs some
+    # activation memory and is scoped to runs that ask for the probe, so no other configuration
+    # changes. Must happen before the first compile.
+    if getattr(args, 'cross_timestep_log_grad_ratio', False):
+        import torch._functorch.config as _ft_config
+        _ft_config.donated_buffer = False
+        print('[xts grad probe] torch._functorch.config.donated_buffer = False '
+              '(required for retain_graph=True on a compiled backward)')
+
+    # Latent-control guards. Every one of these is a silent-wrong-result path, which is the
+    # failure class that has cost this project the most (a training-only conditioning pathway
+    # that never reached the sampler cost four 600-epoch runs). Fail before step 1.
+    if getattr(args, 'use_latent', False):
+        assert args.model.endswith('/2'), (
+            f"--use_latent with --model {args.model}: at img_size {args.img_size} the latent grid "
+            f"is {args.img_size // 8}x{args.img_size // 8}, so only a patch-2 model gives the 256 "
+            f"tokens the pixel twin has. Use --model JiT-L/2.")
+        for _f in ('use_dct', 'use_blurring', 'use_asymflow'):
+            assert not getattr(args, _f, False), (
+                f"--{_f} operates on pixel patches (DCT bases, Gaussian blur, frequency masks) "
+                f"and is meaningless on VAE latents; it would run without erroring.")
+        assert not getattr(args, 'online_probe', False), (
+            "--online_probe feeds raw images to the network, which now expects latents.")
+        try:
+            from util import latent_vae  # noqa: F401
+            latent_vae.get_vae(args.vae_path, device='cpu')
+        except Exception as _e:
+            raise SystemExit(
+                f"--use_latent could not load the VAE ({args.vae_path}): {_e}\n"
+                f"It needs `pip install diffusers`; the weights download from HuggingFace on first use.")
+        print(f"LATENT CONTROL: {args.img_size}px -> {args.img_size // 8}^2 x 4 latents, "
+              f"model {args.model}, FID still scored on decoded 256px images.")
+
+
+    # only INSIDE `if use_cross_timestep:` in the Denoiser, so passing it alone silently
+    # trains a plain baseline under a run name that claims multi-layer alignment. Same
+    # for the two multi-layer-only modifiers. Fail before the first step, not after a
+    # 600-epoch run.
+    if not getattr(args, 'use_cross_timestep', False):
+        for _f in ('cross_timestep_align_layers', 'cross_timestep_align_layers_teacher'):
+            assert not (getattr(args, _f, '') or '').strip(), (
+                f"--{_f} requires --use_cross_timestep (it is ignored otherwise, "
+                f"which would silently train a plain baseline).")
+        assert not getattr(args, 'cross_timestep_ml_share_head', False), (
+            "--cross_timestep_ml_share_head requires --use_cross_timestep "
+            "--cross_timestep_align_layers.")
+        assert getattr(args, 'cross_timestep_ml_sample_k', 0) == 0, (
+            "--cross_timestep_ml_sample_k requires --use_cross_timestep "
+            "--cross_timestep_align_layers.")
+    else:
+        _ml = (getattr(args, 'cross_timestep_align_layers', '') or '').strip()
+        if not _ml:
+            assert not getattr(args, 'cross_timestep_ml_share_head', False), (
+                "--cross_timestep_ml_share_head only applies to the multi-layer path; "
+                "pass --cross_timestep_align_layers.")
+            assert getattr(args, 'cross_timestep_ml_sample_k', 0) == 0, (
+                "--cross_timestep_ml_sample_k only applies to the multi-layer path; "
+                "pass --cross_timestep_align_layers.")
 
     device = torch.device(args.device)
 
@@ -794,6 +1145,26 @@ def main(args):
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print("Number of trainable parameters: {:.6f}M".format(n_params / 1e6))
 
+    # Echo the resolved Self-Flow geometry. The layer pair is derived from depth RATIOS,
+    # so the actual block indices are worth having in the log rather than recomputing.
+    if getattr(args, 'use_selfflow', False):
+        if getattr(args, 'selfflow_paper_head', False):
+            print("Self-Flow (reference head): R_M={}, gamma={}, student_layer={}, "
+                  "teacher_layer={}, teacher_ema={}".format(
+                      args.selfflow_mask_ratio, args.selfflow_lambda_rep,
+                      model.selfflow_student_layer, model.selfflow_teacher_layer,
+                      args.selfflow_teacher_ema_decay))
+        elif args.selfflow_lambda_rep > 0:
+            print("Self-Flow (xts head): R_M={}, gamma={}, student_layer={}, "
+                  "teacher_layer={}, ema_teacher={}".format(
+                      args.selfflow_mask_ratio, args.selfflow_lambda_rep,
+                      args.cross_timestep_align_layer,
+                      args.cross_timestep_align_layer_teacher,
+                      args.cross_timestep_use_ema_teacher))
+        else:
+            print("Self-Flow (dual-timestep only): R_M={}, indep_t={}".format(
+                args.selfflow_mask_ratio, args.selfflow_indep_t))
+
     model.to(device)
 
     eff_batch_size = args.batch_size * misc.get_world_size()
@@ -823,6 +1194,49 @@ def main(args):
     checkpoint_path = os.path.join(args.resume, "checkpoint-last.pth") if args.resume else None
     if checkpoint_path and os.path.exists(checkpoint_path):
         checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+        # [P2] Resume is strict AND by directory, and any two arms with the same head
+        # count have IDENTICAL state-dict shapes — so a stale checkpoint-last.pth left in
+        # a reused output dir loads without error under a DIFFERENT alignment geometry,
+        # producing a run that is a silent blend of two configs. Refuse instead.
+        _saved_args = checkpoint.get('args', None)
+        if _saved_args is not None:
+            _guard = (
+                'model', 'seed', 'use_cross_timestep',
+                'cross_timestep_align_layer', 'cross_timestep_align_layer_teacher',
+                'cross_timestep_align_layers', 'cross_timestep_align_layers_teacher',
+                'cross_timestep_lambda_ssl', 'cross_timestep_lambda_var',
+                'cross_timestep_var_gamma', 'cross_timestep_conv_proj',
+                'cross_timestep_spatial_norm', 'cross_timestep_ml_share_head',
+                'cross_timestep_ml_sample_k',
+                # These four also change the alignment objective while leaving every
+                # state-dict key and shape identical — i.e. exactly the silent class this
+                # guard exists to catch.
+                'cross_timestep_snorm_mode', 'cross_timestep_qs_grad_unscale',
+                'cross_timestep_no_predictor', 'cross_timestep_shared_noise',
+                'cross_timestep_t_gap_max', 'cross_timestep_use_ema_teacher',
+                'cross_timestep_n_teacher_views', 'cross_timestep_var_perslot',
+                'cross_timestep_t_t_max',
+                'cross_timestep_pair_mode', 'cross_timestep_noise_rho',
+                # Self-Flow: same story — these change the objective/view construction
+                # while leaving every state-dict key and shape identical. Checkpoints
+                # written before the 2026-08-04 per-token-adaLN fix are ALSO shape-
+                # identical and cannot be detected here, so start fixed Self-Flow runs
+                # in a FRESH --output_dir rather than resuming a pre-fix directory.
+                'use_selfflow', 'selfflow_mask_ratio', 'selfflow_lambda_rep',
+                'selfflow_indep_t', 'selfflow_indep_noise', 'selfflow_siam_gap',
+                'selfflow_cond_only', 'selfflow_no_token_cond', 'selfflow_homog_marginal',
+                'selfflow_paper_head', 'selfflow_student_layer_ratio',
+                'selfflow_teacher_layer_ratio', 'selfflow_teacher_ema_decay',
+                'selfflow_proj_hidden',
+            )
+            _bad = [(f, getattr(_saved_args, f), getattr(args, f))
+                    for f in _guard
+                    if hasattr(_saved_args, f) and hasattr(args, f)
+                    and getattr(_saved_args, f) != getattr(args, f)]
+            assert not _bad, (
+                f"Refusing to resume {checkpoint_path}: it was written by a DIFFERENT "
+                f"configuration. Mismatches (field, checkpoint, now): {_bad}. "
+                f"Use a fresh --output_dir/--resume directory for this arm.")
         model_without_ddp.load_state_dict(checkpoint['model'])
 
         ema_state_dict1 = checkpoint['model_ema1']
@@ -874,6 +1288,45 @@ def main(args):
     # Evaluate generation
     if args.evaluate_gen:
         print("Evaluating checkpoint at {} epoch".format(args.start_epoch))
+
+        # CFG sweep: score N (scale, interval) points from ONE checkpoint load. The
+        # RNG is re-seeded to the SAME state before every point, so all points share
+        # the initial noise per class and the FID differences are pure CFG.
+        if args.cfg_sweep:
+            points = parse_cfg_sweep(args.cfg_sweep, args)
+            out_txt = args.cfg_sweep_out or os.path.join(args.output_dir, 'cfg_sweep_results.txt')
+            header = [
+                f'checkpoint         : {checkpoint_path}',
+                f'model              : {args.model}   (epoch in ckpt: {args.start_epoch - 1})',
+            ]
+            if args.cfg_sweep_note:
+                header.append('')
+                header.extend(args.cfg_sweep_note.split('|'))
+                header.append('')
+            print(f"CFG sweep: {len(points)} points -> {out_txt}")
+            results = {}
+            if misc.is_main_process():
+                write_cfg_sweep_table(out_txt, points, results, args, header)
+            for i, (scale, tmin, tmax) in enumerate(points):
+                model_without_ddp.cfg_scale = scale
+                model_without_ddp.cfg_interval = (tmin, tmax)
+                print(f"[cfg sweep {i + 1}/{len(points)}] cfg={scale:g} interval=({tmin:g}, {tmax:g})")
+                t0 = time.time()
+                torch.cuda.empty_cache()
+                with torch.random.fork_rng():
+                    torch.manual_seed(seed)
+                    with torch.no_grad():
+                        fid, isc = evaluate(model_without_ddp, args, 0, batch_size=args.gen_bsz,
+                                            log_writer=log_writer, wandb_run=wandb_run,
+                                            exp_log=exp_log,
+                                            metric_tag=f'_cfg{scale:g}_int{tmin:g}_res{args.img_size}')
+                torch.cuda.empty_cache()
+                if misc.is_main_process():
+                    results[i] = (fid, isc, time.time() - t0)
+                    table = write_cfg_sweep_table(out_txt, points, results, args, header)
+                    print(table)
+            return
+
         with torch.random.fork_rng():
             torch.manual_seed(seed)
             with torch.no_grad():

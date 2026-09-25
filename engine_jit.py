@@ -10,8 +10,42 @@ import cv2
 import util.misc as misc
 import util.lr_sched as lr_sched
 from util.exp_log import TBucketAccumulator
+from util import latent_vae
 import torch_fidelity
 import copy
+
+
+# [P1] Per-head cross-timestep telemetry emitted by the MULTI-LAYER alignment forward
+# (denoiser._forward_cross_timestep_multilayer). The K-averaged p_s_std / proj_eff_rank
+# cannot reveal a single collapsed head, so the multi-layer path also emits one entry per
+# head slot; these are picked up generically so adding a pair needs no logging change.
+_XTS_PER_HEAD_PREFIXES = ('p_s_std_h', 'proj_eff_rank_h', 'ssl_loss_h', 'var_loss_h', 'ml_w_h')
+
+
+def _xts_extra_scalars(extras):
+    """Per-head + n_pairs scalars from a multi-layer xts forward; empty for single-pair.
+    Also picks up the single-pair timestep-pairing diagnostics, which make the
+    equal-marginal / ordering properties readable straight off wandb."""
+    out = [(k, v) for k, v in extras.items() if k.startswith(_XTS_PER_HEAD_PREFIXES)]
+    if 'n_pairs' in extras:
+        out.append(('n_pairs', extras['n_pairs']))
+    for k in ('t_s_mean', 't_t_mean', 'ssl_fire_rate', 't_gap_fired'):
+        if k in extras:
+            out.append((k, extras[k]))
+    # Gradient-ratio probe (--cross_timestep_log_grad_ratio). Present only on the steps
+    # the probe ran, so a missing key means no sample at this step, not a failure.
+    for k in ('p_s_norm', 'q_s_norm', 'grad_align', 'grad_fm', 'grad_ratio'):
+        if k in extras:
+            out.append((k, extras[k]))
+    # Parameter-space extension (--cross_timestep_probe_params). These keys are dynamic --
+    # one per trunk block below the alignment layer, times the target source -- so they are
+    # matched by prefix rather than listed. Without this the probe would run and cost
+    # backward passes while logging nothing, which is the failure mode the explicit list
+    # above invites.
+    out += [(k, v) for k, v in extras.items()
+            if k.startswith(('pgrad_ratio_', 'pgrad_cos_', 'pgrad_xcos_', 'pgrad_reldiff_',
+                             'pgrad_ctrl_reldiff_', 'tgrad_xcos_', 'tgrad_reldiff_'))]
+    return out
 
 
 def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, epoch,
@@ -76,10 +110,22 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
                 model_without_ddp.aux_warmup_mult = min(1.0, prog / we)
             else:
                 model_without_ddp.aux_warmup_mult = 1.0
+            # [P6] Fraction of TOTAL training elapsed, read by the multi-layer forward to
+            # weight the extra alignment pairs. Derived from the epoch counter (not a step
+            # counter), so it is identical on every rank and correct after a resume.
+            model_without_ddp.ml_progress = (
+                (epoch + data_iter_step / len(data_loader)) / max(1, args.epochs))
 
         # normalize image to [-1, 1]
         x = x.to(device, non_blocking=True).to(torch.float32).div_(255)
         x = x * 2.0 - 1.0
+        # LATENT CONTROL: the only place the training input space changes. Everything
+        # downstream -- the flow schedule, the alignment head, the EMA teacher -- sees a
+        # (B, 4, 32, 32) unit-scale tensor instead of a (B, 3, 256, 256) one and is otherwise
+        # untouched. The encode is under no_grad and the VAE is frozen, so no gradient, no
+        # optimizer state, and nothing added to the checkpoint.
+        if getattr(args, 'use_latent', False):
+            x = latent_vae.encode(x, args.vae_path)
         labels = labels.to(device, non_blocking=True)
 
         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
@@ -132,17 +178,29 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
                 sq = p.grad.detach().float().pow(2).sum()
                 comp_sqsum[top] = comp_sqsum[top] + sq if top in comp_sqsum else sq
             comp_norms = {k: v.sqrt().item() for k, v in comp_sqsum.items()}
+        # Diagnostic mode (--probe_no_update): run the real forward and the probe, then take NO
+        # optimizer step, so the student state is identical for every probed minibatch. Without it
+        # the 32 minibatches of a diagnostic pass are measured at 32 different states, which is the
+        # confound the analysis plan asked to remove.
+        _probe_no_update = bool(getattr(args, 'probe_no_update', False))
+
         # Measure total grad-norm (pre-clip). Clip when --grad_clip > 0, else pass inf (no-op).
         clip_val = getattr(args, 'grad_clip', 0.0)
         grad_norm = torch.nn.utils.clip_grad_norm_(
             model.parameters(), clip_val if clip_val > 0 else float('inf')
         )
         was_clipped = bool(clip_val > 0 and grad_norm.item() > clip_val)
-        optimizer.step()
+        if _probe_no_update:
+            # Diagnostic pass: discard the gradients and advance neither the parameters nor the EMA
+            # shadows, so every probed minibatch is measured at exactly the same student state.
+            optimizer.zero_grad(set_to_none=True)
+        else:
+            optimizer.step()
 
         torch.cuda.synchronize()
 
-        model_without_ddp.update_ema()
+        if not _probe_no_update:
+            model_without_ddp.update_ema()
 
         # dual-ascent update of rate multiplier (iter 1 standalone OR V5/V6 in extras)
         rate_value = None
@@ -174,12 +232,27 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
                 var_loss=extras['var_loss'].item(),
                 p_s_std=extras['p_s_std'].item(),
             )
+            # Print the probe to the console too: the console log is how every number in
+            # this project's paper is read back, and an export-only metric has already
+            # been lost once.
+            if 'grad_ratio' in extras:
+                metric_logger.update(
+                    q_s_norm=extras['q_s_norm'].item(),
+                    grad_align=extras['grad_align'].item(),
+                    grad_fm=extras['grad_fm'].item(),
+                    grad_ratio=extras['grad_ratio'].item(),
+                )
             if 'proj_eff_rank' in extras:
                 metric_logger.update(proj_eff_rank=extras['proj_eff_rank'].item())
             if 'jepa_loss' in extras:
                 metric_logger.update(jepa_loss=extras['jepa_loss'].item())
             if 'cls_ssl_loss' in extras:
                 metric_logger.update(cls_ssl_loss=extras['cls_ssl_loss'].item())
+            if 'noise_corr' in extras:
+                metric_logger.update(noise_corr=extras['noise_corr'].item())
+            _mlx = _xts_extra_scalars(extras)
+            if _mlx:
+                metric_logger.update(**{k: v.item() for k, v in _mlx})
         if use_generic_log and extras is not None:
             metric_logger.update(**{k: v.item() for k, v in extras['_log'].items()})
         lr = optimizer.param_groups[0]["lr"]
@@ -230,6 +303,8 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
                     log_writer.add_scalar('xts/p_s_std', extras['p_s_std'].item(), epoch_1000x)
                     if 'proj_eff_rank' in extras:
                         log_writer.add_scalar('xts/proj_eff_rank', extras['proj_eff_rank'].item(), epoch_1000x)
+                    for _k, _v in _xts_extra_scalars(extras):
+                        log_writer.add_scalar(f'xts/{_k}', _v.item(), epoch_1000x)
                 if use_generic_log and extras is not None:
                     for k, v in extras['_log'].items():
                         log_writer.add_scalar(f'ssl/{k}', v.item(), epoch_1000x)
@@ -280,6 +355,8 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
                         wandb_payload['xts/p_s_std'] = extras['p_s_std'].item()
                         if 'proj_eff_rank' in extras:
                             wandb_payload['xts/proj_eff_rank'] = extras['proj_eff_rank'].item()
+                        for _k, _v in _xts_extra_scalars(extras):
+                            wandb_payload[f'xts/{_k}'] = _v.item()
                     if use_generic_log and extras is not None:
                         for k, v in extras['_log'].items():
                             wandb_payload[f'ssl/{k}'] = v.item()
@@ -318,6 +395,15 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
                         payload['xts_var_loss'] = float(extras['var_loss'].item())
                         payload['xts_p_s_std']  = float(extras['p_s_std'].item())
                         payload['xts_align_layer'] = int(model_without_ddp.cross_ts_align_layer)
+                        # On the multi-layer path xts_align_layer above is the UNUSED
+                        # single-pair value, so record the geometry actually in force.
+                        if getattr(model_without_ddp, 'cross_ts_multilayer', False):
+                            payload['xts_align_layers'] = list(
+                                model_without_ddp.cross_ts_align_layers)
+                            payload['xts_align_layers_teacher'] = list(
+                                model_without_ddp.cross_ts_align_layers_teacher)
+                        for _k, _v in _xts_extra_scalars(extras):
+                            payload[f'xts_{_k}'] = float(_v.item())
                     if use_generic_log and extras is not None:
                         for k, v in extras['_log'].items():
                             payload[f'ssl_{k}'] = float(v.item())
@@ -342,7 +428,17 @@ def train_one_epoch(model, model_without_ddp, data_loader, optimizer, device, ep
 
 
 def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wandb_run=None,
-             exp_log=None):
+             exp_log=None, metric_tag=None):
+    """Sample args.num_images images with the current cfg settings and score FID/IS.
+
+    Returns (fid, inception_score) on rank 0 and (None, None) elsewhere, since only
+    rank 0 holds a log_writer and scores the folder.
+
+    metric_tag overrides the tensorboard/wandb metric suffix. The default suffix keys
+    only on the cfg SCALE, so a caller that evaluates two points with the same scale
+    and different cfg intervals (the CFG sweep) must pass a distinct tag or the two
+    points collide on one metric name.
+    """
 
     model_without_ddp.eval()
     world_size = misc.get_world_size()
@@ -387,6 +483,15 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wan
         with torch.amp.autocast('cuda', dtype=torch.bfloat16):
             sampled_images = model_without_ddp.generate(labels_gen)
 
+        # LATENT CONTROL: generate() returned latents, so decode before scoring. FID is
+        # computed on 256x256 pixels against the same fid_stats file as every other run in
+        # this ledger, which is what makes the latent row's FID readable at all.
+        # Chunked: this batch is --gen_bsz (2048), and one un-chunked decoder call asks for a
+        # single 17 GB allocation.
+        if getattr(args, 'use_latent', False):
+            sampled_images = latent_vae.decode(
+                sampled_images, args.vae_path, chunk=args.vae_chunk)
+
         torch.distributed.barrier()
 
         # denormalize images
@@ -409,6 +514,9 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wan
     model_without_ddp.load_state_dict(model_state_dict)
 
     # compute FID and IS
+    # Only rank 0 holds a log_writer, so only rank 0 scores the folder; the other
+    # ranks fall through to the barrier and return (None, None).
+    fid, inception_score = None, None
     if log_writer is not None:
         if args.img_size == 256:
             fid_statistics_file = 'fid_stats/jit_in256_stats.npz'
@@ -416,20 +524,42 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wan
             fid_statistics_file = 'fid_stats/jit_in512_stats.npz'
         else:
             raise NotImplementedError
+        # Precision/recall needs the reference set's FEATURES, which the mu/sigma in fid_stats/
+        # cannot provide, so it is only available when --eval_prc_ref points at a reference image
+        # folder (build one with prepare_ref.py --max_images 50000 --stratify). Without the flag
+        # the call is byte-identical to before, so every existing FID number is unaffected.
+        _prc_ref = getattr(args, 'eval_prc_ref', '') or ''
+        _use_prc = bool(_prc_ref) and os.path.isdir(_prc_ref)
+        if _prc_ref and not _use_prc:
+            print(f"WARNING: --eval_prc_ref {_prc_ref} is not a directory; "
+                  f"skipping precision/recall")
+        # Both scoring paths run on the SAME generated folder. Scoring them in two separate
+        # --evaluate_gen passes would generate two different sample sets, and the npz FID and the
+        # precision/recall would then describe different images.
         metrics_dict = torch_fidelity.calculate_metrics(
-            input1=save_folder,
-            input2=None,
+            input1=save_folder, input2=None,
             fid_statistics_file=fid_statistics_file,
-            cuda=True,
-            isc=True,
-            fid=True,
-            kid=False,
-            prc=False,
-            verbose=False,
+            cuda=True, isc=True, fid=True, kid=False, prc=False, verbose=False,
         )
+        if _use_prc:
+            _folder = torch_fidelity.calculate_metrics(
+                input1=save_folder, input2=_prc_ref,
+                cuda=True, isc=False, fid=True, kid=False, prc=True, verbose=False,
+            )
+            # Namespaced so the npz FID stays the one the rest of the project quotes.
+            for _k, _v in _folder.items():
+                metrics_dict[f'folder_{_k}'] = _v
         fid = metrics_dict['frechet_inception_distance']
         inception_score = metrics_dict['inception_score_mean']
-        postfix = "_cfg{}_res{}".format(model_without_ddp.cfg_scale, args.img_size)
+        # Precision/recall, and anything else the fork reports (an sFID key if this build has one).
+        # Printed rather than assumed: whether sFID exists is a property of the installed
+        # torch-fidelity, not something to claim without seeing the key.
+        _extra_metrics = {k: v for k, v in metrics_dict.items()
+                          if k not in ('frechet_inception_distance', 'inception_score_mean')}
+        if _extra_metrics:
+            print("extra metrics: " + "  ".join(f"{k}={v}" for k, v in sorted(_extra_metrics.items())))
+        postfix = metric_tag if metric_tag is not None else "_cfg{}_res{}".format(
+            model_without_ddp.cfg_scale, args.img_size)
         log_writer.add_scalar('fid{}'.format(postfix), fid, epoch)
         log_writer.add_scalar('is{}'.format(postfix), inception_score, epoch)
         if wandb_run is not None:
@@ -446,11 +576,36 @@ def evaluate(model_without_ddp, args, epoch, batch_size=64, log_writer=None, wan
                 'fid': float(fid),
                 'inception_score': float(inception_score),
                 'cfg': float(model_without_ddp.cfg_scale),
+                'cfg_interval_min': float(model_without_ddp.cfg_interval[0]),
+                'cfg_interval_max': float(model_without_ddp.cfg_interval[1]),
                 'img_size': int(args.img_size),
                 'num_images': int(args.num_images),
                 'sampling_method': str(model_without_ddp.method),
                 'num_sampling_steps': int(model_without_ddp.steps),
             })
+        # FIXED-RULE SAMPLE SHEET. The class ids come from --eval_sample_classes, which is set in
+        # the launcher BEFORE the run, and image index -> class is deterministic here
+        # (class_label_gen_world assigns num_images/class_num consecutive indices per class), so
+        # which images are kept is decided without looking at any output. Copied out before the
+        # folder is removed.
+        _sheet_classes = getattr(args, 'eval_sample_classes', '') or ''
+        if _sheet_classes:
+            per_class = args.num_images // args.class_num
+            n_keep = int(getattr(args, 'eval_sample_per_class', 4) or 4)
+            sheet_dir = os.path.join(args.output_dir, 'sample_sheet')
+            os.makedirs(sheet_dir, exist_ok=True)
+            kept = 0
+            for _c in [int(v) for v in _sheet_classes.split(',') if v.strip()]:
+                for _j in range(n_keep):
+                    _idx = _c * per_class + _j
+                    _src = os.path.join(save_folder, '{}.png'.format(str(_idx).zfill(5)))
+                    if os.path.exists(_src):
+                        shutil.copyfile(_src, os.path.join(
+                            sheet_dir, f'cls{_c:04d}_{_j}_cfg{model_without_ddp.cfg_scale}.png'))
+                        kept += 1
+            print(f"sample sheet: kept {kept} images in {sheet_dir}")
+
         shutil.rmtree(save_folder)
 
     torch.distributed.barrier()
+    return fid, inception_score

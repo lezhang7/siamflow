@@ -14,7 +14,20 @@ from util.hard_concrete import make_gate
 
 
 def modulate(x, shift, scale):
-    return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+    # shift/scale are (B, D) for the usual per-sample conditioning, or (B, L, D) when
+    # the timestep is per-token (Self-Flow dual-timestep). Broadcast up to x's rank so
+    # both share one path; for (B, D) this is exactly the original single unsqueeze(1).
+    while shift.ndim < x.ndim:
+        shift = shift.unsqueeze(1)
+        scale = scale.unsqueeze(1)
+    return x * (1 + scale) + shift
+
+
+def apply_gate(x, gate):
+    # Same broadcasting rule as modulate, for the adaLN residual gates.
+    while gate.ndim < x.ndim:
+        gate = gate.unsqueeze(1)
+    return x * gate
 
 
 class BottleneckPatchEmbed(nn.Module):
@@ -176,9 +189,13 @@ class TimestepEmbedder(nn.Module):
         return embedding
 
     def forward(self, t):
-        t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
+        # t is (B,) for a per-sample timestep, or (B, N) when every patch token has its
+        # own timestep (Self-Flow dual-timestep). Flatten -> embed -> restore the leading
+        # shape, so (B,) still returns exactly (B, D).
+        input_shape = t.shape
+        t_freq = self.timestep_embedding(t.reshape(-1), self.frequency_embedding_size)
         t_emb = self.mlp(t_freq)
-        return t_emb
+        return t_emb.reshape(*input_shape, -1)
 
 
 class LabelEmbedder(nn.Module):
@@ -297,7 +314,7 @@ class FinalLayer(nn.Module):
 
     @torch.compile
     def forward(self, x, c):
-        shift, scale = self.adaLN_modulation(c).chunk(2, dim=1)
+        shift, scale = self.adaLN_modulation(c).chunk(2, dim=-1)
         x = modulate(self.norm_final(x), shift, scale)
         x = self.linear(x)
         return x
@@ -320,8 +337,8 @@ class JiTBlock(nn.Module):
     @torch.compile
     def forward(self, x,  c, feat_rope=None):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=-1)
-        x = x + gate_msa.unsqueeze(1) * self.attn(modulate(self.norm1(x), shift_msa, scale_msa), rope=feat_rope)
-        x = x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+        x = x + apply_gate(self.attn(modulate(self.norm1(x), shift_msa, scale_msa), rope=feat_rope), gate_msa)
+        x = x + apply_gate(self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp)), gate_mlp)
         return x
 
 
@@ -559,6 +576,17 @@ class JiT(nn.Module):
              have been applied (1-indexed: =L means after blocks[0..L-1]), stash
              the patch-token features (in-context tokens stripped) on
              self._last_feat. Used by cross-timestep SSL.
+        t_tokens: (N, num_patches) or None. Self-Flow dual-timestep: each PATCH token's
+             own timestep tau. When given, the adaLN conditioning becomes per-token
+             (B, num_patches, hidden) and `t` is used only for the lead (in-context /
+             register) tokens, which are not patches and so have no tau of their own.
+             This is the whole reason it is routed through adaLN rather than added into
+             the token features: with a UNIFORM tau, per-token adaLN collapses exactly
+             onto the scalar-`t` path, so training with heterogeneous tau and sampling
+             with a scalar t sit on the SAME conditioning pathway. t_tokens=None is the
+             baseline forward, bit-for-bit. Cost: adaLN_modulation runs on all tokens
+             instead of once per sample, so a dual-timestep training step is ~1.5x the
+             baseline block FLOPs; sampling is unaffected.
         cond_vec: (N, hidden_size) or None. Extra per-sample conditioning added
              directly into the adaLN conditioning `c`. Used by representation-
              conditioned flow matching (method ①) to inject the bottlenecked
@@ -583,7 +611,13 @@ class JiT(nn.Module):
         # CFLB: c_base holds everything that is NOT class (time, + optional M_t /
         # cond_vec added below); c_full = c_base + y_emb is the baseline conditioning.
         # Early blocks receive c_base (class-free) only when CFLB is active.
-        c_base = t_emb
+        #
+        # Self-Flow dual-timestep: with t_tokens the patch conditioning goes per-token,
+        # (B, num_patches, hidden). The lead tokens are not patches, so they keep the
+        # per-sample scalar `t` (c_lead_*). Everything stays 2-D when t_tokens is None.
+        c_base = self.t_embedder(t_tokens) if t_tokens is not None else t_emb
+        c_lead_base = t_emb
+        per_token_c = c_base.ndim == 3
 
         # forward JiT
         if self.use_dct:
@@ -604,20 +638,35 @@ class JiT(nn.Module):
                 B = M_t.shape[0]
                 C = self.in_channels
                 M_t = M_t.unsqueeze(1).expand(B, C, -1).reshape(B, -1)
-            c_base = c_base + self.M_embedder(M_t)
+            m_emb = self.M_embedder(M_t)
+            c_base = c_base + (m_emb.unsqueeze(1) if per_token_c else m_emb)
+            c_lead_base = c_lead_base + m_emb
 
         # Representation conditioning (method ①): cond_vec is already projected to
         # hidden_size by RepCondHead, so it is added straight into adaLN.
         if cond_vec is not None:
-            c_base = c_base + cond_vec
+            c_base = c_base + (cond_vec.unsqueeze(1) if per_token_c else cond_vec)
+            c_lead_base = c_lead_base + cond_vec
 
         # CFLB conditioning + deferred-injection frontier. When in_context_late is
         # None this reduces exactly to baseline (c_full everywhere, lead at
         # in_context_start). class_free_early=False keeps y in the early adaLN (arm-B).
-        c_full = c_base + y_emb
+        c_full = c_base + (y_emb.unsqueeze(1) if per_token_c else y_emb)
+        c_lead_full = c_lead_base + y_emb
         cflb = self.in_context_late is not None
         lead_at = self.in_context_late if cflb else self.in_context_start
         defer_y = cflb and self.class_free_early
+
+        # Per-token conditioning has to line up with the sequence once the lead tokens
+        # are prepended, so build the lead rows once here rather than per block. In the
+        # scalar path these alias c_base / c_full, keeping the loop byte-identical.
+        if per_token_c and self.lead_len > 0:
+            c_base_seq = torch.cat(
+                [c_lead_base.unsqueeze(1).expand(-1, self.lead_len, -1), c_base], dim=1)
+            c_full_seq = torch.cat(
+                [c_lead_full.unsqueeze(1).expand(-1, self.lead_len, -1), c_full], dim=1)
+        else:
+            c_base_seq, c_full_seq = c_base, c_full
 
         # JEPA-Flow: replace masked patch tokens with the learned sentinel BEFORE
         # pos_embed, so a masked token = sentinel + its positional embedding (it
@@ -627,18 +676,6 @@ class JiT(nn.Module):
             x = x * (1 - m) + self.mask_token.to(x.dtype) * m
 
         x = x + self.pos_embed
-
-        # Self-Flow (heterogeneous per-token noise): inject a PER-TOKEN timestep cue
-        # additively on the patch tokens (before the lead tokens are prepended), so the
-        # model knows each patch's own noise level when a subset of patches is noised
-        # at a different (noisier) timestep on the SAME FM forward. Reuses the main
-        # t_embedder (zero new params; byte-identical baseline when t_tokens is None).
-        # adaLN conditioning `c` still carries the per-SAMPLE base timestep — this is an
-        # additive correction, not a replacement, so the hot adaLN path is untouched.
-        if t_tokens is not None:
-            B_t, N_t = t_tokens.shape
-            tt_emb = self.t_embedder(t_tokens.reshape(-1)).reshape(B_t, N_t, self.hidden_size)
-            x = x + tt_emb.to(x.dtype)
 
         # Multi-layer capture (Path B): stash patch features at SEVERAL alignment
         # layers in a single forward. Separate from the single capture_feat_layer
@@ -667,7 +704,11 @@ class JiT(nn.Module):
                     lead.append(ic)
                 x = torch.cat(lead + [x], dim=1)
             # CFLB: class-free adaLN for the early local-structure builder.
-            c_i = c_base if (defer_y and i < self.in_context_late) else c_full
+            has_lead = self.lead_len > 0 and i >= lead_at
+            if defer_y and i < self.in_context_late:
+                c_i = c_base_seq if has_lead else c_base
+            else:
+                c_i = c_full_seq if has_lead else c_full
             rope_i = self.feat_rope if i < lead_at else self.feat_rope_incontext
             if self.grad_checkpointing and self.training:
                 # use_reentrant=False so captured block outputs (e.g. _last_feat for the
@@ -742,6 +783,22 @@ def JiT_H_32(**kwargs):
                bottleneck_dim=256, in_context_len=32, in_context_start=10, patch_size=32, **kwargs)
 
 
+# --- patch 2, for the LATENT control only -------------------------------------------------
+# 32x32x4 SD-VAE latents at patch 2 give (32/2)^2 = 256 tokens, exactly the token count of
+# 256x256 pixels at patch 16. Depth, width, heads, register count and in_context_start are
+# copied verbatim from the /16 twin so the latent row differs from the pixel row in the input
+# space and nothing else. bottleneck_dim is likewise left at the /16 value; note that a latent
+# patch carries only 4*2*2 = 16 numbers, so the "bottleneck" is a widening here rather than a
+# compression -- it is not doing any work, and matching it costs nothing.
+def JiT_B_2(**kwargs):
+    return JiT(depth=12, hidden_size=768, num_heads=12,
+               bottleneck_dim=128, in_context_len=32, in_context_start=4, patch_size=2, **kwargs)
+
+def JiT_L_2(**kwargs):
+    return JiT(depth=24, hidden_size=1024, num_heads=16,
+               bottleneck_dim=128, in_context_len=32, in_context_start=8, patch_size=2, **kwargs)
+
+
 JiT_models = {
     'JiT-B/16': JiT_B_16,
     'JiT-B/32': JiT_B_32,
@@ -751,4 +808,6 @@ JiT_models = {
     'JiT-XL/32': JiT_XL_32,
     'JiT-H/16': JiT_H_16,
     'JiT-H/32': JiT_H_32,
+    'JiT-B/2': JiT_B_2,
+    'JiT-L/2': JiT_L_2,
 }

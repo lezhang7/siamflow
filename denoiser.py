@@ -1,4 +1,5 @@
 import copy
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -55,9 +56,24 @@ class Denoiser(nn.Module):
             getattr(args, 'use_asymflow', False)
             and getattr(args, 'asymflow_variant', 'v1') in ('v2', 'v3', 'v4', 'v7')
         )
+        # LATENT CONTROL. --use_latent swaps the input space and NOTHING else: the model still
+        # sees 256 tokens (32x32 latents at patch 2 == 256x256 pixels at patch 16), the same
+        # depth/width/registers, the same schedule. args.img_size stays the IMAGE resolution --
+        # it drives the crop and picks the FID statistics file -- so the network's own input
+        # size is derived here, and here only. See util/latent_vae.py.
+        self._latent = bool(getattr(args, 'use_latent', False))
+        if self._latent:
+            from util.latent_vae import DOWNSAMPLE, LATENT_CHANNELS
+            _net_in_chans = LATENT_CHANNELS
+            _net_input_size = args.img_size // DOWNSAMPLE
+            assert _net_input_size * DOWNSAMPLE == args.img_size, \
+                f"--img_size {args.img_size} is not divisible by the VAE downsample {DOWNSAMPLE}"
+        else:
+            _net_in_chans = 3
+            _net_input_size = args.img_size
         self.net = JiT_models[args.model](
-            input_size=args.img_size,
-            in_channels=3,
+            input_size=_net_input_size,
+            in_channels=_net_in_chans,
             num_classes=args.class_num,
             attn_drop=args.attn_dropout,
             proj_drop=args.proj_dropout,
@@ -73,7 +89,10 @@ class Denoiser(nn.Module):
             class_free_early=not getattr(args, 'cflb_keep_early_class', False),
             grad_checkpointing=getattr(args, 'grad_checkpointing', False),
         )
-        self.img_size = args.img_size
+        # The shape the SAMPLER draws noise in. Equal to the image size in pixel space; equal to
+        # the latent grid under --use_latent, where evaluate() decodes back to pixels.
+        self.img_size = _net_input_size
+        self.gen_channels = _net_in_chans
         self.num_classes = args.class_num
 
         self.label_drop_prob = args.label_drop_prob
@@ -264,8 +283,39 @@ class Denoiser(nn.Module):
             self.cross_ts_var_gamma = args.cross_timestep_var_gamma
             # A3 ablation: ε_t = ε_s -> teacher and student on same forward trajectory
             self.cross_ts_shared_noise = args.cross_timestep_shared_noise
+            # Noise coupling of the two views. eps_t = rho*eps_s + sqrt(1-rho^2)*xi with
+            # xi an independent standard draw, so eps_t keeps the marginal law of eps_s for
+            # EVERY rho and only the joint law moves. rho=0 is independent noise (the
+            # reported configuration), rho=1 is one shared draw (SRA / Self-Flow).
+            # --cross_timestep_shared_noise is the rho=1 endpoint and is kept for the
+            # existing configs and the resume guard; the two must not disagree.
+            self.cross_ts_noise_rho = float(getattr(args, 'cross_timestep_noise_rho', 0.0))
+            assert 0.0 <= self.cross_ts_noise_rho <= 1.0, (
+                f'cross_timestep_noise_rho must be in [0,1], got {self.cross_ts_noise_rho}')
+            assert not (self.cross_ts_shared_noise and self.cross_ts_noise_rho > 0.0), (
+                '--cross_timestep_shared_noise already means rho=1; do not also pass '
+                '--cross_timestep_noise_rho > 0.')
             # A4 ablation: cap on the (t_t - t_s) gap. 1.0 = full range, 0.2 = SRA-like.
             self.cross_ts_t_gap_max = args.cross_timestep_t_gap_max
+            # Upper CAP on the teacher timestep. t_gap_max caps the GAP; this caps how
+            # clean the teacher may get. Motivation: input-level informativeness is
+            # monotone in t, but the network's own features at t->1 are its LEAST
+            # informative (the task degenerates to copying the input), so the useful
+            # teacher timestep is interior. 1.0 = no cap => byte-identical.
+            self.cross_ts_t_t_max = getattr(args, 'cross_timestep_t_t_max', 1.0)
+            # Timestep-pairing scheme. 'cond' (default) = t_t | t_s ~ U(t_s, 1): ordering
+            # always holds but the two roles carry DIFFERENT marginals (E 0.331 vs 0.665).
+            # 'iid_gate' draws both from p(t) so each role's marginal is exactly p(t) and
+            # gates L_rep on t_t > t_s; 'iid_gate_rev' gates on the opposite sign and is
+            # the direction control. See _forward_cross_timestep for why both properties
+            # cannot hold unconditionally at once.
+            self.cross_ts_pair_mode = getattr(args, 'cross_timestep_pair_mode', 'cond')
+            assert self.cross_ts_pair_mode in ('cond', 'iid_gate', 'iid_gate_rev'), \
+                f"unknown cross_timestep_pair_mode {self.cross_ts_pair_mode!r}"
+            assert not (self.cross_ts_pair_mode != 'cond'
+                        and getattr(args, 'cross_timestep_align_layers', None)), (
+                "--cross_timestep_pair_mode is implemented on the single-pair path only; "
+                "it would be silently ignored by --cross_timestep_align_layers.")
             # A1 ablation: EMA teacher (BYOL-style) instead of shared-weight (SimSiam).
             self.cross_ts_use_ema_teacher = args.cross_timestep_use_ema_teacher
             self.cross_ts_ema_decay = args.cross_timestep_ema_decay
@@ -294,6 +344,29 @@ class Denoiser(nn.Module):
             # the conv parameter count and per-token correspondence are unchanged —
             # isolating "conv gain == spatial locality" from "conv gain == capacity".
             self.cross_ts_shuffle_tokens = getattr(args, 'cross_timestep_shuffle_tokens', False)
+            # Decomposition of what the standardization device changes. 'full' is the
+            # behaviour every published run of this project used, so the default keeps
+            # those runs byte-identical.
+            self.cross_ts_snorm_mode = getattr(args, 'cross_timestep_snorm_mode', 'full')
+            # Removes the 1/||q_s|| factor from the alignment gradient, so the auxiliary
+            # term's effective weight is lambda rather than lambda/||q_s||. See the note
+            # in cross_timestep_alignment_loss on why this multiplies rather than divides.
+            self.cross_ts_qs_grad_unscale = getattr(args, 'cross_timestep_qs_grad_unscale', False)
+            # Diagnostic only: logs ||p_s||, ||q_s|| and the ratio of the two loss
+            # gradients measured at the trunk feature where the auxiliary term enters.
+            self.cross_ts_log_grad_ratio = getattr(args, 'cross_timestep_log_grad_ratio', False)
+            self.cross_ts_probe_params = getattr(args, 'cross_timestep_probe_params', False)
+            self.cross_ts_grad_log_every = int(getattr(args, 'cross_timestep_grad_log_every', 500))
+            self._xts_grad_step = 0
+            # Anti-collapse form. The cosine objective's optimum is saturated by ANY
+            # projection direction field that does not depend on x0 (see the paper's
+            # trunk-level remark) — including a fixed but SPATIALLY VARYING template.
+            # The default pooled VICReg flattens (B, N) together and so cannot see that
+            # mode: a template that varies over tokens has healthy pooled std. The
+            # per-slot form takes the std ACROSS THE BATCH at each (token, channel), so
+            # it forces every token position to vary across images — the term the
+            # degenerate solution actually requires. Default False => byte-identical.
+            self.cross_ts_var_perslot = getattr(args, 'cross_timestep_var_perslot', False)
             self._xts_grid = int(round(self.net.x_embedder.num_patches ** 0.5))
             self.cross_ts_head = CrossTimestepHead(
                 embed_dim=embed_dim,
@@ -307,6 +380,7 @@ class Denoiser(nn.Module):
                 conv_kernel=self.cross_ts_conv_kernel,
                 no_predictor=self.cross_ts_no_predictor,
                 shuffle_tokens=self.cross_ts_shuffle_tokens,
+                snorm_mode=self.cross_ts_snorm_mode,
             )
             n_blocks = len(self.net.blocks)
             # Path B (multi-layer geometry): align SEVERAL student->teacher layer
@@ -337,6 +411,35 @@ class Denoiser(nn.Module):
                 # find_unused_parameters is True whenever --use_cross_timestep is set.
                 # It still costs optimizer state and checkpoint size. Left allocated so
                 # single-pair checkpoints stay loadable against a multi-layer build.
+                # [P3] SHARED HEAD across pairs. Default False -> one head per pair
+                # (byte-identical to before: same ModuleList length, same construction
+                # order, hence the same init-RNG consumption). When True a SINGLE head
+                # serves every pair, so "add a second student depth" costs ZERO extra
+                # parameters — the complement of the duplicate-pair control (which adds
+                # parameters at ZERO extra depth). Together they identify whether any
+                # multi-layer effect is depth or head capacity.
+                self.cross_ts_ml_share_head = getattr(
+                    args, 'cross_timestep_ml_share_head', False)
+                # [P4] STOCHASTIC pair sampling: use only `sample_k` of the K pairs on
+                # each step (round-robin). Gives depth COVERAGE without inflating the
+                # total auxiliary dose and without diluting the per-site dose — the one
+                # multi-layer reduction scheme that holds both constant. 0 = off (all
+                # pairs every step, today's behaviour, no index/RNG work at all).
+                self.cross_ts_ml_sample_k = int(getattr(
+                    args, 'cross_timestep_ml_sample_k', 0) or 0)
+                assert 0 <= self.cross_ts_ml_sample_k <= len(self.cross_ts_align_layers), (
+                    f"cross_timestep_ml_sample_k must be in [0, K={len(self.cross_ts_align_layers)}], "
+                    f"got {self.cross_ts_ml_sample_k}")
+                # Round-robin phase counter. Incremented once per multi-layer forward, so
+                # it advances identically on every rank (all ranks run the same number of
+                # iterations) — a rank-INVARIANT index, unlike torch.rand, which would
+                # differ per rank because main_jit seeds with args.seed + get_rank().
+                self._ml_step = 0
+                # Cache of fixed row subsets for the effective-rank diagnostic, keyed by
+                # row count. Populated lazily from a private CPU generator, so it never
+                # touches the training RNG stream and never enters the state dict.
+                self._xts_rank_idx = {}
+                n_heads = 1 if self.cross_ts_ml_share_head else len(self.cross_ts_align_layers)
                 self.xts_heads = nn.ModuleList([
                     CrossTimestepHead(
                         embed_dim=embed_dim, proj_dim=proj_dim, proj_hidden=proj_hidden,
@@ -346,9 +449,29 @@ class Denoiser(nn.Module):
                         conv_kernel=self.cross_ts_conv_kernel,
                         no_predictor=self.cross_ts_no_predictor,
                         shuffle_tokens=self.cross_ts_shuffle_tokens,
+                        snorm_mode=self.cross_ts_snorm_mode,
                     )
-                    for _ in self.cross_ts_align_layers
+                    for _ in range(n_heads)
                 ])
+                # [P2] The multi-layer forward implements ONLY the plain cross-timestep
+                # objective. Every flag below is silently IGNORED on this path, so a
+                # mis-composed config would burn a 600-epoch run while logging under a
+                # name that claims otherwise. Fail at construction instead.
+                for _flag, _on in (
+                    ('use_ret', getattr(args, 'use_ret', False)
+                        and getattr(args, 'ret_max', 0.0) > 0),
+                    ('use_cls_ssl', getattr(args, 'use_cls_ssl', False)),
+                    ('use_jepa_flow', getattr(args, 'use_jepa_flow', False)),
+                    ('use_selfflow', getattr(args, 'use_selfflow', False)),
+                    ('cross_timestep_lambda_decorr',
+                        getattr(args, 'cross_timestep_lambda_decorr', 0.0) > 0),
+                    ('cross_timestep_n_teacher_views',
+                        getattr(args, 'cross_timestep_n_teacher_views', 1) != 1),
+                ):
+                    assert not _on, (
+                        f"--{_flag} is NOT implemented on the multi-layer cross-timestep "
+                        f"path (--cross_timestep_align_layers). It would be silently "
+                        f"ignored. Drop it, or run the single-pair path instead.")
             assert 1 <= self.cross_ts_align_layer <= n_blocks, (
                 f"cross_timestep_align_layer must be in [1, {n_blocks}], "
                 f"got {self.cross_ts_align_layer}")
@@ -420,12 +543,24 @@ class Denoiser(nn.Module):
 
         # Self-Flow heterogeneous per-token noise (2026-06-18). JiT-native realization
         # of Self-Flow / Dual-Timestep masking that respects "don't starve the
-        # conditional FM forward" ([[feedback_dont_starve_conditioning]]): a subset of
+        # conditional FM forward": a subset of
         # patch tokens is noised at a NOISIER per-token timestep on the SAME forward,
-        # the model is told each token's noise level (additive per-token t-embed), and
-        # the FM velocity target is computed per-token at its own τ — so EVERY token
-        # keeps a valid velocity target (no starvation). Sampling is UNCHANGED (uniform
-        # t -> t_tokens=None -> byte-identical baseline forward). No new parameters.
+        # the model is told each token's noise level (PER-TOKEN adaLN conditioning, see
+        # model_jit.JiT.forward's t_tokens), and the FM velocity target is computed
+        # per-token at its own τ — so EVERY token keeps a valid velocity target (no
+        # starvation). Sampling is UNCHANGED: a uniform t means t_tokens=None, and
+        # per-token adaLN collapses exactly onto the scalar-t path, so train and sample
+        # share one conditioning pathway. No new parameters.
+        #
+        # 2026-08-04 BUGFIX. The first port injected the per-token timestep as an
+        # ADDITIVE embedding on the patch features (x += t_embedder(τ)) while adaLN kept
+        # only the per-sample base t. Sampling passes t_tokens=None, so that additive
+        # term was present on every training step and ABSENT at every sampling step —
+        # a train/test mismatch on a term the network learns to depend on, and a shared
+        # t_embedder corrupted by the second use. All four L/16 runs
+        # (selfflow-{r25,r50,full-sg,full-ema}) sat at FID 250-400 vs a 2.36 baseline.
+        # Routing τ through adaLN, as the verified reference implementation does
+        # (forever208/jit_test@JiT_self_flow), removes the mismatch by construction.
         #
         # Self-Flow has TWO separable components (Chefer et al. 2026, §3.3 + §3.4):
         #   (1) Dual-Timestep Scheduling  — the heterogeneous per-token noise above.
@@ -434,10 +569,12 @@ class Denoiser(nn.Module):
         #       UNIFORMLY-noised image at τ_min = min(t, s) and the student sees the
         #       mixed τ. This is the actual self-supervised objective; (1) only
         #       creates the information asymmetry that makes (2) non-trivial.
-        # `use_selfflow` turns on (1). `--selfflow_lambda_rep > 0` adds (2), which
-        # requires the cross-timestep head (--use_cross_timestep) to supply the
-        # projector/predictor; that combination is dispatched to
-        # _forward_selfflow_rep, NOT to the xts forward.
+        # `use_selfflow` turns on (1). `--selfflow_lambda_rep > 0` adds (2), via one of
+        # two heads: `--selfflow_paper_head` reproduces the reference exactly (plain
+        # 2-layer projector, 1-cos, EMA teacher, no VICReg) and needs no other flags;
+        # otherwise the cross-timestep head (--use_cross_timestep) supplies the
+        # projector/predictor. Either way the dispatch goes to a Self-Flow forward, NOT
+        # to the xts forward.
         self.use_selfflow = getattr(args, 'use_selfflow', False)
         if self.use_selfflow:
             # NOTE: self.use_dino / self.use_repcond are assigned in blocks BELOW this
@@ -452,19 +589,63 @@ class Denoiser(nn.Module):
             self.selfflow_lambda_rep = getattr(args, 'selfflow_lambda_rep', 0.0)
             self.selfflow_siam_gap = getattr(args, 'selfflow_siam_gap', False)
             self.selfflow_indep_noise = getattr(args, 'selfflow_indep_noise', False)
-            # (2) needs the head; (1) alone does not.
+            self.selfflow_cond_only = getattr(args, 'selfflow_cond_only', False)
+            self.selfflow_no_token_cond = getattr(args, 'selfflow_no_token_cond', False)
+            self.selfflow_homog_marginal = getattr(args, 'selfflow_homog_marginal', False)
+            assert sum([self.selfflow_cond_only, self.selfflow_no_token_cond,
+                        self.selfflow_homog_marginal]) <= 1, (
+                'the three Self-Flow mechanism probes decompose the SAME change and are '
+                'mutually exclusive; pass at most one.')
+            assert not (self.selfflow_lambda_rep > 0 and (self.selfflow_cond_only
+                        or self.selfflow_no_token_cond or self.selfflow_homog_marginal)), (
+                'the mechanism probes modify _forward_selfflow (the no-alignment path); they '
+                'are NOT wired into _forward_selfflow_rep, so combining them with '
+                '--selfflow_lambda_rep > 0 would silently ignore them.')
+            self.selfflow_paper_head = getattr(args, 'selfflow_paper_head', False)
+            # (2) needs a head; (1) alone does not.
             if self.selfflow_lambda_rep > 0:
-                assert self.use_cross_timestep, (
-                    "--selfflow_lambda_rep > 0 needs the alignment head; pass "
-                    "--use_cross_timestep (its align layers / conv-proj / teacher "
-                    "flags configure the Self-Flow L_rep head).")
+                assert self.use_cross_timestep or self.selfflow_paper_head, (
+                    "--selfflow_lambda_rep > 0 needs an alignment head: pass "
+                    "--selfflow_paper_head for the reference's plain projector + EMA "
+                    "teacher, or --use_cross_timestep to use our xts head (its align "
+                    "layers / conv-proj / teacher flags then configure L_rep).")
+            assert not (self.selfflow_paper_head and self.selfflow_lambda_rep <= 0), (
+                "--selfflow_paper_head only builds the L_rep head; it is a no-op "
+                "without --selfflow_lambda_rep > 0.")
+            assert not (self.selfflow_paper_head and self.use_cross_timestep), (
+                "--selfflow_paper_head and --use_cross_timestep are two different "
+                "L_rep heads; pick one.")
             assert not (self.selfflow_siam_gap and self.selfflow_lambda_rep <= 0), (
                 "--selfflow_siam_gap only affects the L_rep forward; it is a no-op "
                 "without --selfflow_lambda_rep > 0.")
+
+            # Reference-faithful L_rep head (forever208/jit_test@JiT_self_flow):
+            # layer pair from depth RATIOS (0.3 / 0.7), a plain Linear-SiLU-Linear
+            # projector on the student only, and a deepcopy'd EMA teacher backbone.
+            if self.selfflow_paper_head:
+                depth = len(self.net.blocks)
+                self.selfflow_student_layer = max(
+                    1, round(args.selfflow_student_layer_ratio * depth))
+                self.selfflow_teacher_layer = min(depth, max(
+                    self.selfflow_student_layer + 1,
+                    round(args.selfflow_teacher_layer_ratio * depth)))
+                self.selfflow_ema_decay = args.selfflow_teacher_ema_decay
+                d = self.net.hidden_size
+                h = args.selfflow_proj_hidden if args.selfflow_proj_hidden > 0 else d
+                self.selfflow_projector = nn.Sequential(
+                    nn.Linear(d, h), nn.SiLU(), nn.Linear(h, d),
+                )
+                self.teacher_net = copy.deepcopy(self.net)
+                for p in self.teacher_net.parameters():
+                    p.requires_grad_(False)
         else:
             self.selfflow_lambda_rep = 0.0
             self.selfflow_siam_gap = False
             self.selfflow_indep_noise = False
+            self.selfflow_cond_only = False
+            self.selfflow_no_token_cond = False
+            self.selfflow_homog_marginal = False
+            self.selfflow_paper_head = False
 
         # DINO/SwAV prototype-clustering SSL (method ②, 2026-05-29).
         # Same two-view scaffold as cross-timestep (student noisy, teacher cleaner,
@@ -703,6 +884,45 @@ class Denoiser(nn.Module):
             x_tgt = x + scale * xi
         return x_tgt, scale
 
+    def _xts_teacher_noise(self, eps_s):
+        """Teacher-view noise under the family's noise coupling.
+
+        Returns eps_t with per-element correlation rho to eps_s and the SAME marginal
+        law as eps_s for every rho, so the student view -- and therefore the input
+        distribution the FM loss sees -- does not move as rho varies. The paper states
+        the coupling as eps_s = rho*eps_t + sqrt(1-rho^2)*xi; the code draws eps_s
+        first, so it uses the equivalent eps_t = rho*eps_s + sqrt(1-rho^2)*xi (the same
+        bivariate normal).
+
+          rho = 0   independent draws. Takes the identical branch as before this flag
+                    existed, so default runs stay byte-identical.
+          rho = 1   one shared draw, equivalently --cross_timestep_shared_noise.
+
+        Called once per teacher view, so with n_teacher_views > 1 each view gets its
+        own xi at the same rho.
+        """
+        rho = self.cross_ts_noise_rho
+        if self.cross_ts_shared_noise or rho >= 1.0:
+            return eps_s
+        fresh = torch.randn_like(eps_s) * self.noise_scale
+        if rho <= 0.0:
+            return fresh
+        return rho * eps_s + math.sqrt(1.0 - rho * rho) * fresh
+
+    def _xts_var_loss(self, p):
+        """VICReg variance term for the cross-timestep head.
+
+        p: (B, N, P) student projection. Two forms:
+          - pooled (default): std over all B*N tokens per channel. Blind to an
+            x0-INDEPENDENT but spatially varying projection template, which is a
+            global minimizer of the cosine alignment.
+          - per-slot (--cross_timestep_var_perslot): std ACROSS THE BATCH at each
+            (token, channel), so every token position must vary across images.
+        """
+        if self.cross_ts_var_perslot:
+            return vicreg_perslot_loss(p, gamma=self.cross_ts_var_gamma)
+        return vicreg_variance_loss(p, gamma=self.cross_ts_var_gamma)
+
     def sample_t(self, n: int, device=None):
         z = torch.randn(n, device=device) * self.P_std + self.P_mean
         return torch.sigmoid(z)
@@ -736,6 +956,8 @@ class Denoiser(nn.Module):
             # L_rep on => full Self-Flow (Dual-Timestep + cross-view alignment).
             # Otherwise => Dual-Timestep scheduling only (paper Fig. 2b).
             if self.selfflow_lambda_rep > 0:
+                if self.selfflow_paper_head:
+                    return self._forward_selfflow_paper(x, labels)
                 return self._forward_selfflow_rep(x, labels)
             return self._forward_selfflow(x, labels)
         if self.use_cross_timestep:
@@ -1111,9 +1333,35 @@ class Denoiser(nn.Module):
                 torch.full_like(t_s_scalar, self.cross_ts_t_gap_max),
                 (1.0 - t_s_scalar),
             )
-            return t_s_scalar + gap
+            # clamp(max=..) can only lower t_t; keep t_t >= t_s so the teacher is never
+            # the NOISIER view (matters only for the ~0.01% of draws with t_s above the cap).
+            return torch.maximum((t_s_scalar + gap).clamp(max=self.cross_ts_t_t_max), t_s_scalar)
 
-        tt_scalars = [_sample_tt() for _ in range(max(1, n_views))]
+        # --- timestep pairing -----------------------------------------------------
+        # 'cond' (default, = the 2.13 arm): t_t | t_s ~ U(t_s, 1). Ordering holds with
+        # probability 1, but the two roles then have DIFFERENT marginals — measured
+        # E[t_s]=0.331 vs E[t_t]=0.665. Nothing forces the alignment target to come
+        # from the same law the FM loss trains on.
+        #
+        # 'iid_gate' / 'iid_gate_rev': draw BOTH from p(t) independently, so each role's
+        # marginal is exactly p(t), then apply L_rep only on the rows whose ordering is
+        # the wanted one. Exactly one of {ordering, equal marginals} can hold
+        # unconditionally (if X,Y share a marginal and Y>X a.s. then E[Y-X]>0 while
+        # E[Y]-E[X]=0 — contradiction), so this trades "ordered on every row" for
+        # "ordered on every row the loss actually sees", which is the property that
+        # matters. The FM loss keeps ALL rows at t_s ~ p(t), so the generative objective
+        # is untouched; the teacher forward also runs on all rows, so the teacher network
+        # is evaluated at exactly p(t). '_rev' gates on the OPPOSITE sign (teacher
+        # NOISIER) and is the direction control: same marginals, same |gap| law, same
+        # fire rate, only the sign of the information flow differs.
+        ssl_row_mask = None
+        if self.cross_ts_pair_mode == 'cond':
+            tt_scalars = [_sample_tt() for _ in range(max(1, n_views))]
+        else:
+            tt_scalars = [self.sample_t(bsz, device=x.device) for _ in range(max(1, n_views))]
+            _ref = tt_scalars[0] if n_views <= 1 else torch.stack(tt_scalars, dim=0).mean(dim=0)
+            ssl_row_mask = ((_ref > t_s_scalar) if self.cross_ts_pair_mode == 'iid_gate'
+                            else (_ref < t_s_scalar))
         # Predictor sees the mean teacher timestep (== the single t_t when n_views==1).
         t_t_pred = tt_scalars[0] if n_views <= 1 else torch.stack(tt_scalars, dim=0).mean(dim=0)
 
@@ -1158,7 +1406,8 @@ class Denoiser(nn.Module):
             p_t_sum = None
             for tt in tt_scalars:
                 tt_v = tt.view(-1, *([1] * (x.ndim - 1)))
-                eps_t = eps_s if self.cross_ts_shared_noise else torch.randn_like(x) * self.noise_scale
+                eps_t = self._xts_teacher_noise(eps_s)
+                eps_t_last = eps_t
                 z_t = tt_v * x_tgt + (1 - tt_v) * eps_t
                 teacher_backbone(z_t, tt, labels_dropped,
                                  capture_feat_layer=self.cross_ts_align_layer_teacher,
@@ -1171,14 +1420,215 @@ class Denoiser(nn.Module):
             if self.use_cls_ssl:
                 p_t_cls = self.cls_head.project(teacher_backbone._last_global)
 
-        ssl_loss = cross_timestep_alignment_loss(q_s, p_t)
-        var_loss = vicreg_variance_loss(p_s, gamma=self.cross_ts_var_gamma)
+        # Row gate (pair_mode != 'cond'): average the alignment over the rows whose
+        # ordering is the wanted one. Mean-over-fired, not sum-over-all, so the
+        # per-fired-row gradient scale matches the ungated case and lambda_ssl keeps its
+        # meaning. VICReg stays on ALL rows — it guards the projector, it is not part of
+        # the alignment, and keeping it ungated holds its dose identical to 'cond'.
+        ssl_loss = cross_timestep_alignment_loss(
+            q_s, p_t, sample_mask=ssl_row_mask,
+            grad_unscale=self.cross_ts_qs_grad_unscale)
+        var_loss = self._xts_var_loss(p_s)
+
+        # Diagnostic: the ratio of the two losses' gradient norms, measured at feat_s,
+        # the trunk activation where the auxiliary term enters. The derivation in the
+        # paper says the auxiliary term's effective weight is lambda/||q_s||, and this is
+        # the quantity that claim is about; every earlier run only logged std(p_s), which
+        # the predictor sits between. Both gradients are taken with respect to the SAME
+        # tensor, so the ratio is a like-for-like comparison rather than two norms in
+        # different spaces. retain_graph is required because the real backward on
+        # total_loss still has to run afterwards; create_graph stays False so these
+        # probes add no second-order graph. Run only every Nth step: each probe is two
+        # partial backward passes.
+        xts_grad_probe = {}
+        if self.cross_ts_log_grad_ratio and self.training:
+            self._xts_grad_step += 1
+            if self._xts_grad_step % self.cross_ts_grad_log_every == 0:
+                with torch.no_grad():
+                    xts_grad_probe['p_s_norm'] = p_s.detach().norm(dim=-1).mean()
+                    xts_grad_probe['q_s_norm'] = q_s.detach().norm(dim=-1).mean()
+                try:
+                    g_align = torch.autograd.grad(
+                        self.cross_ts_lambda_ssl * ssl_loss, feat_s,
+                        retain_graph=True, create_graph=False, allow_unused=True)[0]
+                    g_fm = torch.autograd.grad(
+                        fm_loss, feat_s,
+                        retain_graph=True, create_graph=False, allow_unused=True)[0]
+                    na = g_align.detach().norm() if g_align is not None else torch.zeros((), device=x.device)
+                    nf = g_fm.detach().norm() if g_fm is not None else torch.zeros((), device=x.device)
+                    xts_grad_probe['grad_align'] = na
+                    xts_grad_probe['grad_fm'] = nf
+                    xts_grad_probe['grad_ratio'] = na / nf.clamp_min(1e-12)
+
+                    # Parameter-space extension (--cross_timestep_probe_params). The ratio
+                    # above is measured at one activation; the question "what does the
+                    # auxiliary term do to the generator's update" is about the PARAMETERS
+                    # that receive both losses, which are the blocks below the alignment
+                    # layer. Reported per block, with the cosine as well as the ratio: a
+                    # large auxiliary gradient that points the same way as the FM gradient
+                    # is a different situation from an equally large one that opposes it.
+                    #
+                    # The target source is also switched here, against the SAME student
+                    # state, the SAME minibatch and the SAME teacher noise (eps_t_last),
+                    # so 'online' and 'lagged' are a paired comparison. Comparing two
+                    # training runs instead would confound the target with a student that
+                    # has already diverged.
+                    #
+                    # A cosine needs BOTH gradients, so a block whose alignment gradient is
+                    # zero is skipped rather than reported as cosine 0.
+                    if getattr(self, 'cross_ts_probe_params', False):
+                        n_below = min(self.cross_ts_align_layer, len(self.net.blocks))
+                        variants = {'same': ssl_loss}
+                        if getattr(self, 'teacher_net', None) is not None and len(tt_scalars) == 1:
+                            other = self.net if self.cross_ts_use_ema_teacher else self.teacher_net
+                            with torch.no_grad():
+                                _tt = tt_scalars[0]
+                                _ttv = _tt.view(-1, *([1] * (x.ndim - 1)))
+                                _zt = _ttv * x_tgt + (1 - _ttv) * eps_t_last
+                                other(_zt, _tt, labels_dropped,
+                                      capture_feat_layer=self.cross_ts_align_layer_teacher,
+                                      capture_global_layer=_cap_global)
+                                _pt_other = self.cross_ts_head.project(other._last_feat)
+                            variants['switched'] = cross_timestep_alignment_loss(
+                                q_s, _pt_other, sample_mask=ssl_row_mask,
+                                grad_unscale=self.cross_ts_qs_grad_unscale)
+
+                        # Block-major so both target variants' alignment gradients for a block
+                        # are in hand at the same time. That is required for the two DIRECT
+                        # comparisons below: equal norms and equal cosine-similarity to the FM
+                        # gradient do NOT imply the two alignment gradients are close to each
+                        # other -- two vectors can match in length and in angle to a third while
+                        # pointing far apart. pgrad_xcos and pgrad_reldiff test that directly.
+                        for _b in range(n_below):
+                            _ps = [p for p in self.net.blocks[_b].parameters()
+                                   if p.requires_grad]
+                            if not _ps:
+                                continue
+                            _gf = torch.autograd.grad(
+                                fm_loss, _ps, retain_graph=True,
+                                create_graph=False, allow_unused=True)
+                            _ff = torch.cat([g.reshape(-1) for g in _gf
+                                             if g is not None]) \
+                                if any(g is not None for g in _gf) else None
+                            if _ff is None:
+                                continue
+                            _fn = _ff.norm()
+                            if _fn == 0:
+                                continue
+                            _aligns = {}
+                            for _name, _sl in variants.items():
+                                _ga = torch.autograd.grad(
+                                    self.cross_ts_lambda_ssl * _sl, _ps,
+                                    retain_graph=True, create_graph=False,
+                                    allow_unused=True)
+                                _fa = torch.cat([g.reshape(-1) for g in _ga
+                                                 if g is not None]) \
+                                    if any(g is not None for g in _ga) else None
+                                if _fa is None:
+                                    continue
+                                _an = _fa.norm()
+                                if _an == 0:
+                                    continue
+                                _aligns[_name] = (_fa, _an)
+                                _tag = f'{_name}_b{_b}'
+                                xts_grad_probe[f'pgrad_ratio_{_tag}'] = _an / _fn.clamp_min(1e-12)
+                                # Cosine SIMILARITY, not an angle.
+                                xts_grad_probe[f'pgrad_cos_{_tag}'] = torch.dot(
+                                    _fa, _ff) / (_an * _fn).clamp_min(1e-12)
+                            if 'same' in _aligns and 'switched' in _aligns:
+                                # Name by the SOURCE, not by same/switched: 'same' is whichever
+                                # target this run trains with, so the mapping depends on the flag.
+                                if self.cross_ts_use_ema_teacher:
+                                    _ema, _onl = _aligns['same'], _aligns['switched']
+                                else:
+                                    _ema, _onl = _aligns['switched'], _aligns['same']
+                                _ae, _ne = _ema
+                                _ao, _no = _onl
+                                _d = (_ao - _ae).norm()
+                                xts_grad_probe[f'pgrad_xcos_b{_b}'] = torch.dot(
+                                    _ae, _ao) / (_ne * _no).clamp_min(1e-12)
+                                # BOTH denominators. The single-denominator version could not be
+                                # read without knowing which arm it was relative to.
+                                xts_grad_probe[f'pgrad_reldiff_ema_b{_b}'] = _d / _ne.clamp_min(1e-12)
+                                xts_grad_probe[f'pgrad_reldiff_online_b{_b}'] = _d / _no.clamp_min(1e-12)
+                                # Kept under the old key so the earlier series stays readable.
+                                xts_grad_probe[f'pgrad_reldiff_b{_b}'] = (
+                                    (_aligns['switched'][0] - _aligns['same'][0]).norm()
+                                    / _aligns['same'][1].clamp_min(1e-12))
+
+                                # TOTAL training gradient, both sources. Same three terms and the
+                                # same coefficients as the real total_loss below, with only the
+                                # alignment term's target swapped -- a two-term sum would omit the
+                                # variance term and would not be the gradient training follows.
+                                _tots = {}
+                                for _nm, _sl2 in variants.items():
+                                    _tl = (fm_loss + self.cross_ts_lambda_ssl * _sl2
+                                           + self.cross_ts_lambda_var * var_loss)
+                                    if _nm == 'same':
+                                        self._probe_total_same = _tl.detach()
+                                    _gt = torch.autograd.grad(
+                                        _tl, _ps, retain_graph=True, create_graph=False,
+                                        allow_unused=True)
+                                    _ft = torch.cat([g.reshape(-1) for g in _gt
+                                                     if g is not None]) \
+                                        if any(g is not None for g in _gt) else None
+                                    if _ft is not None and _ft.norm() > 0:
+                                        _tots[_nm] = (_ft, _ft.norm())
+                                if 'same' in _tots and 'switched' in _tots:
+                                    if self.cross_ts_use_ema_teacher:
+                                        _te, _to = _tots['same'], _tots['switched']
+                                    else:
+                                        _te, _to = _tots['switched'], _tots['same']
+                                    _dt = (_to[0] - _te[0]).norm()
+                                    xts_grad_probe[f'tgrad_xcos_b{_b}'] = torch.dot(
+                                        _te[0], _to[0]) / (_te[1] * _to[1]).clamp_min(1e-12)
+                                    xts_grad_probe[f'tgrad_reldiff_ema_b{_b}'] = (
+                                        _dt / _te[1].clamp_min(1e-12))
+                                    xts_grad_probe[f'tgrad_reldiff_online_b{_b}'] = (
+                                        _dt / _to[1].clamp_min(1e-12))
+                                del _tots
+
+                                # SAME-SOURCE CONTROL. Recompute the alignment against the target
+                                # this run already uses and diff it against itself. Anything other
+                                # than ~0 means the probe's own arithmetic contributes at the scale
+                                # of the effect, which would make the 0.19-0.29 above unreadable.
+                                _ctrl = cross_timestep_alignment_loss(
+                                    q_s, p_t, sample_mask=ssl_row_mask,
+                                    grad_unscale=self.cross_ts_qs_grad_unscale)
+                                _gc = torch.autograd.grad(
+                                    self.cross_ts_lambda_ssl * _ctrl, _ps,
+                                    retain_graph=True, create_graph=False, allow_unused=True)
+                                _fc = torch.cat([g.reshape(-1) for g in _gc
+                                                 if g is not None]) \
+                                    if any(g is not None for g in _gc) else None
+                                if _fc is not None and _fc.norm() > 0:
+                                    _a_own = _aligns['same'][0]
+                                    xts_grad_probe[f'pgrad_ctrl_reldiff_b{_b}'] = (
+                                        (_fc - _a_own).norm()
+                                        / _aligns['same'][1].clamp_min(1e-12))
+                            del _aligns
+                except RuntimeError as e:
+                    # A probe must never take the run down. If the graph does not permit
+                    # it, drop the measurement for this step and say so once.
+                    if self._xts_grad_step <= self.cross_ts_grad_log_every:
+                        print(f'[xts grad probe disabled] {e}')
+                    self.cross_ts_log_grad_ratio = False
 
         total_loss = (
             fm_loss
             + self.cross_ts_lambda_ssl * ssl_loss
             + self.cross_ts_lambda_var * var_loss
         )
+        # The parameter-space probe rebuilds this expression to take the TOTAL gradient for both
+        # target sources. Verify the rebuild against the real thing rather than assuming it: a
+        # divergence here would mean the reported total-gradient quantities are not the gradient
+        # training follows.
+        if getattr(self, '_probe_total_same', None) is not None:
+            _pd = float((total_loss.detach() - self._probe_total_same).abs())
+            if _pd > 1e-4:
+                print(f'[xts grad probe] WARNING: rebuilt total loss differs from the real one '
+                      f'by {_pd:.3e}; total-gradient numbers from this step are not trustworthy')
+            self._probe_total_same = None
 
         # Global-CLS SSL term (additive; rides the FM forward, no extra forward).
         if self.use_cls_ssl:
@@ -1285,11 +1735,45 @@ class Denoiser(nn.Module):
             'loss_per_sample': fm_loss_per_sample.detach(),
             't_t_per_sample': t_t_pred.detach(),
         }
+        # Pairing diagnostics. These make the two properties the mode is supposed to
+        # deliver VERIFIABLE from wandb rather than assumed: xts/t_s_mean and
+        # xts/t_t_mean must AGREE under the iid modes (both p(t), ~0.331) and must
+        # DIVERGE under 'cond' (~0.331 vs ~0.665); xts/ssl_fire_rate must sit at ~0.50;
+        # xts/t_gap_fired is the mean gap on the rows the loss actually saw, and its
+        # sign is the sanity check that the gate picked the intended direction.
+        # Gradient-ratio probe, present only on the steps it actually ran. engine_jit
+        # forwards any xts/grad_* key straight through, so an absent key on the other
+        # steps simply means no point is logged rather than a hole in the series.
+        for _k, _v in xts_grad_probe.items():
+            extras[_k] = _v.detach()
+        with torch.no_grad():
+            extras['t_s_mean'] = t_s_scalar.mean().detach()
+            extras['t_t_mean'] = t_t_pred.mean().detach()
+            if ssl_row_mask is not None:
+                m = ssl_row_mask.to(t_s_scalar.dtype)
+                extras['ssl_fire_rate'] = m.mean().detach()
+                extras['t_gap_fired'] = (
+                    ((t_t_pred - t_s_scalar) * m).sum() / m.sum().clamp_min(1.0)
+                ).detach()
         # RET logging: ret_scale is non-None only when RET is active. The engine
         # turns on use_generic_log whenever use_ret is set, and then unconditionally
         # iterates extras['_log'] — so a '_log' key MUST be present here when RET is
         # active (and is harmless to add: the engine only reads its values). Mirrors
         # _forward_standard's _log (mean null-row broadening + null fraction).
+        # Realized noise coupling. corr(eps_s, eps_t) should equal cross_ts_noise_rho
+        # (1.0 under --cross_timestep_shared_noise, 0.0 +- O(1/sqrt(numel)) by default).
+        # Reported whenever either coupling flag is in use, so default runs log exactly as
+        # before. --cross_timestep_shared_noise was previously EXCLUDED here, which left the
+        # rho=1 arm with no telemetry proving the flag had fired — and "the flag silently did
+        # nothing" predicts the same FID as the anchor, so the arm was unfalsifiable. With
+        # shared noise this reports exactly 1.0.
+        if self.cross_ts_noise_rho > 0.0 or self.cross_ts_shared_noise:
+            with torch.no_grad():
+                a_ = eps_s.float().flatten()
+                b_ = eps_t_last.float().flatten()
+                denom = (a_.pow(2).mean().sqrt() * b_.pow(2).mean().sqrt()).clamp_min(1e-12)
+                extras['noise_corr'] = ((a_ * b_).mean() / denom).detach()
+
         if ret_scale is not None:
             is_null = (labels_dropped == self.num_classes)            # (B,) bool
             with torch.no_grad():
@@ -1315,8 +1799,31 @@ class Denoiser(nn.Module):
         # cross_ts_multilayer.
         bsz = x.size(0)
         labels_dropped = self.drop_labels(labels) if self.training else labels
-        student_layers = self.cross_ts_align_layers
-        teacher_layers = self.cross_ts_align_layers_teacher
+        all_student_layers = self.cross_ts_align_layers
+        all_teacher_layers = self.cross_ts_align_layers_teacher
+
+        # [P4] Which pairs are active THIS step. sample_k == 0 (default) selects all of
+        # them, which is byte-identical to the original behaviour and draws no RNG. With
+        # sample_k > 0 the active set walks round-robin over the pair list, so over any K
+        # steps every depth is visited exactly sample_k times: depth COVERAGE at the
+        # single-pair dose. The index comes from a per-module step counter, NOT from
+        # torch.rand — main_jit seeds each rank with args.seed + get_rank(), so a random
+        # draw would select DIFFERENT pairs on different ranks and DDP would average
+        # gradients of different objectives (the arm would silently measure nothing).
+        if self.cross_ts_ml_sample_k > 0:
+            n_all = len(all_student_layers)
+            j0 = self._ml_step * self.cross_ts_ml_sample_k
+            sel = [(j0 + j) % n_all for j in range(self.cross_ts_ml_sample_k)]
+            if self.training:
+                self._ml_step += 1
+        else:
+            sel = list(range(len(all_student_layers)))
+        student_layers = [all_student_layers[i] for i in sel]
+        teacher_layers = [all_teacher_layers[i] for i in sel]
+        # Head index per active pair: the shared-head arm routes every pair through
+        # head 0; otherwise pair i keeps its own head i (so the head<->depth binding is
+        # stable across steps even when sample_k rotates the active set).
+        head_idx = [0 if self.cross_ts_ml_share_head else i for i in sel]
         K = len(student_layers)
 
         # Paired timesteps (single teacher view, full-range gap capped by t_gap_max).
@@ -1327,7 +1834,7 @@ class Denoiser(nn.Module):
             torch.full_like(t_s_scalar, self.cross_ts_t_gap_max),
             (1.0 - t_s_scalar),
         )
-        t_t_scalar = t_s_scalar + gap
+        t_t_scalar = torch.maximum((t_s_scalar + gap).clamp(max=self.cross_ts_t_t_max), t_s_scalar)
 
         eps_s = torch.randn_like(x) * self.noise_scale
         z_s = t_s * x + (1 - t_s) * eps_s
@@ -1351,26 +1858,29 @@ class Denoiser(nn.Module):
         # in a grad context before the no_grad teacher use).
         q_list, p_s_list = [], []
         for k, sl in enumerate(student_layers):
-            p_s = self.xts_heads[k].project(feats_s[sl])
-            q_list.append(self.xts_heads[k].predict(p_s, t_s_scalar, t_t_scalar))
+            head = self.xts_heads[head_idx[k]]
+            p_s = head.project(feats_s[sl])
+            q_list.append(head.predict(p_s, t_s_scalar, t_t_scalar))
             p_s_list.append(p_s)
 
         # Teacher forward (no_grad), cleaner timestep, shared-weight backbone.
         teacher_backbone = self.teacher_net if self.cross_ts_use_ema_teacher else self.net
         with torch.no_grad():
-            eps_t = eps_s if self.cross_ts_shared_noise else torch.randn_like(x) * self.noise_scale
+            eps_t = self._xts_teacher_noise(eps_s)
             t_t = t_t_scalar.view(-1, *([1] * (x.ndim - 1)))
             z_t = t_t * x + (1 - t_t) * eps_t
             teacher_backbone(z_t, t_t_scalar, labels_dropped,
                              capture_feat_layers=set(teacher_layers))
             feats_t = teacher_backbone._last_feats
-            p_t_list = [self.xts_heads[k].project(feats_t[tl])
+            p_t_list = [self.xts_heads[head_idx[k]].project(feats_t[tl])
                         for k, tl in enumerate(teacher_layers)]
 
-        ssl_loss = sum(cross_timestep_alignment_loss(q_list[k], p_t_list[k])
-                       for k in range(K)) / K
-        var_loss = sum(vicreg_variance_loss(p_s_list[k], gamma=self.cross_ts_var_gamma)
-                       for k in range(K)) / K
+        per_pair_ssl = [cross_timestep_alignment_loss(q_list[k], p_t_list[k])
+                        for k in range(K)]
+        per_pair_var = [self._xts_var_loss(p_s_list[k])
+                        for k in range(K)]
+        ssl_loss = sum(per_pair_ssl) / K
+        var_loss = sum(per_pair_var) / K
 
         total_loss = (
             fm_loss
@@ -1379,19 +1889,32 @@ class Denoiser(nn.Module):
         )
 
         with torch.no_grad():
-            # Collapse diagnostics, averaged over the K heads (the single-pair path
-            # reports the same two quantities for its one head, so the wandb panels
-            # line up across single- and multi-layer runs).
+            # Collapse diagnostics. The K-averaged 'p_s_std' / 'proj_eff_rank' keys are
+            # kept so the wandb panels line up with single-pair runs, but the average
+            # HIDES a dead head (std 1.0 + 0.0 reports 0.5, indistinguishable from
+            # 0.5 + 0.5) — and BYOL-style projector collapse with deceptively good FID
+            # is a failure mode this codebase has already hit. So [P1] also emits the
+            # PER-PAIR numbers, keyed by the pair's slot in the align-layers list (with
+            # --cross_timestep_ml_share_head every slot reports the SAME shared head).
             stds, ranks = [], []
             for p in p_s_list:
                 pf = p.detach().reshape(-1, p.size(-1))
                 stds.append(torch.sqrt(pf.var(dim=0) + 1e-4).mean())
                 xr = pf.float()
-                if xr.size(0) > 4096:
-                    # Deterministic stride subsample: unlike torch.randperm this
-                    # consumes no RNG, so adding this diagnostic cannot perturb the
-                    # training noise stream.
-                    xr = xr[:: max(1, xr.size(0) // 4096)][:4096]
+                m = xr.size(0)
+                if m > 4096:
+                    # Fixed random row subset, generated ONCE per shape from a private
+                    # CPU generator (so it consumes none of the training RNG stream) and
+                    # cached. The previous `xr[::m//4096]` stride kept only rows whose
+                    # token index was 0 mod 8 — i.e. two columns of the 16x16 patch grid
+                    # — making the covariance, and hence the effective rank, spatially
+                    # biased and not comparable to the single-pair estimator's randperm.
+                    idx = self._xts_rank_idx.get(m)
+                    if idx is None:
+                        g = torch.Generator().manual_seed(1234)
+                        idx = torch.randperm(m, generator=g)[:4096].to(xr.device)
+                        self._xts_rank_idx[m] = idx
+                    xr = xr[idx]
                 if xr.size(0) >= 2:
                     xr = xr - xr.mean(dim=0, keepdim=True)
                     cov = (xr.t() @ xr) / (xr.size(0) - 1)
@@ -1399,9 +1922,10 @@ class Denoiser(nn.Module):
                     # matmul above; force fp32 before the eigendecomposition.
                     lam = torch.linalg.eigvalsh(cov.float()).clamp_min(0.0)
                     ranks.append((lam.sum() ** 2) / (lam.pow(2).sum() + 1e-12))
+                else:
+                    ranks.append(torch.zeros((), device=x.device))
             p_s_std_mean = torch.stack(stds).mean()
-            eff_rank = (torch.stack(ranks).mean() if ranks
-                        else torch.zeros((), device=x.device))
+            eff_rank = torch.stack(ranks).mean()
 
         extras = {
             'denoise_loss': fm_loss.detach(),
@@ -1422,6 +1946,20 @@ class Denoiser(nn.Module):
                 'n_pairs': torch.tensor(float(K), device=x.device),
             },
         }
+        # [P1] Per-head telemetry, keyed by the pair's slot in --cross_timestep_align_layers
+        # (stable across steps even when --cross_timestep_ml_sample_k rotates the active
+        # set, and unique even for duplicate pairs like "6,6"). These are what the
+        # early collapse gate reads: abort an arm if any p_s_std_h* < 0.05 or
+        # proj_eff_rank_h* < 5, which the K-averaged number cannot reveal.
+        for k, slot in enumerate(sel):
+            extras[f'ssl_loss_h{slot}'] = per_pair_ssl[k].detach()
+            extras[f'var_loss_h{slot}'] = per_pair_var[k].detach()
+            extras[f'p_s_std_h{slot}'] = stds[k].detach()
+            extras[f'proj_eff_rank_h{slot}'] = ranks[k].detach()
+        # Number of pairs ACTIVE this step (== the full K unless sample_k rotates them).
+        # Logged so the number of heads actually being trained is verifiable from wandb
+        # rather than inferred from the flag string.
+        extras['n_pairs'] = torch.tensor(float(K), device=x.device)
         return total_loss, extras
 
     def _forward_selfflow(self, x, labels):
@@ -1429,12 +1967,15 @@ class Denoiser(nn.Module):
 
         A random subset (selfflow_mask_ratio) of patch tokens is noised at a NOISIER
         per-token timestep τ_m < t_s; the rest use the per-sample base t_s. The model
-        is told each patch's τ via an additive per-token t-embedding (adaLN still
-        carries the per-sample base t). The FM velocity target is x - e (constant in t
-        for linear flow), so EVERY token has a valid target at its own noise level —
-        the conditional velocity field is never starved ([[feedback_dont_starve_conditioning]]).
-        The kept (cleaner) tokens give intra-image context the model must use to denoise
-        the noisier masked tokens. Sampling is UNCHANGED (uniform t -> t_tokens=None).
+        is told each patch's τ through PER-TOKEN adaLN conditioning (model_jit's
+        t_tokens), with the per-sample base t still conditioning the lead tokens. The
+        FM velocity target is x - e (constant in t for linear flow), so EVERY token has
+        a valid target at its own noise level — the conditional velocity field is never
+        starved. The kept (cleaner) tokens give
+        intra-image context the model must use to denoise the noisier masked tokens.
+        Sampling is UNCHANGED (uniform t -> t_tokens=None), and because a uniform τ
+        makes per-token adaLN identical to scalar-t adaLN, that is a special case of the
+        training forward rather than a different pathway.
         """
         labels_dropped = self.drop_labels(labels) if self.training else labels
         bsz = x.size(0)
@@ -1452,8 +1993,38 @@ class Denoiser(nn.Module):
         mask = torch.rand(bsz, N, device=x.device) < self.selfflow_mask_ratio   # (B, N) bool
         T = torch.where(mask, t_m.unsqueeze(1), t_s.unsqueeze(1))        # (B, N) per-token t
 
+        # [MECHANISM DECOMPOSITION] The mask changes TWO things at once: the INPUT (each token
+        # is noised at its own level) and the CONDITIONING (the model is told each token's τ).
+        # Three mutually exclusive, default-off modes separate them. Each has an interpretive
+        # limit, stated here because it decides what a result licenses:
+        #
+        #   selfflow_no_token_cond (N2): heterogeneous INPUT, conditioning = per-sample t_s only.
+        #       N2 ≈ E4  ⇒ the input perturbation is the whole story, conditioning is innocent.
+        #       N2 ≈ base ⇒ the input is harmless and the conditioning path is the cause.
+        #       LIMIT: the model must now INFER each token's level, so a loss here can also be
+        #       task ambiguity rather than an off-manifold input.
+        #   selfflow_cond_only (N1): uniform input at t_s, heterogeneous conditioning KEPT.
+        #       LIMIT: asymmetric. The conditioning is deliberately INCONSISTENT with the input
+        #       (it claims tokens are noisier than they are), which never happens in real
+        #       Self-Flow. So a NULL here is informative (the pathway is innocent); a loss here
+        #       is ambiguous between "the pathway hurts" and "lying to the model hurts".
+        #   selfflow_homog_marginal (N3): fully homogeneous input AND conditioning, but the
+        #       per-sample level is drawn from the mask's τ marginal (t_m with prob R_M, else
+        #       t_s). CLEANEST reading of the three: if N3 ≈ E4, the mask has no
+        #       heterogeneity mechanism at all — it merely reweighted the timestep schedule.
+        T_in, T_cond, t_scalar = T, T, t_s
+        if self.selfflow_homog_marginal:
+            use_m = torch.rand(bsz, device=x.device) < self.selfflow_mask_ratio
+            t_h = torch.where(use_m, t_m, t_s)                           # (B,) per SAMPLE
+            T_in = t_h.unsqueeze(1).expand(bsz, N)
+            T_cond, t_scalar = None, t_h        # adaLN must see the level actually applied
+        elif self.selfflow_cond_only:
+            T_in = t_s.unsqueeze(1).expand(bsz, N)                       # uniform input
+        elif self.selfflow_no_token_cond:
+            T_cond = None                                                # heterogeneous input only
+
         # Expand per-token t to pixel space: token n -> its P×P patch block.
-        T_img = T.view(bsz, 1, G, G)
+        T_img = T_in.view(bsz, 1, G, G)
         T_img = T_img.repeat_interleave(P, dim=2).repeat_interleave(P, dim=3)    # (B,1,H,W)
 
         e = torch.randn_like(x) * self.noise_scale
@@ -1464,7 +2035,7 @@ class Denoiser(nn.Module):
         # baseline FM — target and pred share the clamp, so x_pred still targets x.
         v_target = (x - z) / (1 - T_img).clamp_min(self.t_eps)
 
-        x_pred, _ = self.net(z, t_s, labels_dropped, t_tokens=T)
+        x_pred, _ = self.net(z, t_scalar, labels_dropped, t_tokens=T_cond)
         v_pred = (x_pred - z) / (1 - T_img).clamp_min(self.t_eps)
         loss_per_sample = ((v_target - v_pred) ** 2).mean(dim=(1, 2, 3))
         loss = loss_per_sample.mean()
@@ -1588,10 +2159,10 @@ class Denoiser(nn.Module):
         z_s = T_img * x + (1 - T_img) * e_s
         v_target = (x - z_s) / (1 - T_img).clamp_min(self.t_eps)
 
-        # adaLN carries a per-sample base timestep; t_tokens carries each patch's own
-        # tau additively. t_adaln is the unmasked majority's level, so the per-sample
-        # conditioning distribution matches baseline/SiamFlow (see the comment above);
-        # the per-token embedding then acts as a correction on the masked minority.
+        # adaLN carries a per-sample base timestep for the lead tokens; t_tokens gives
+        # each patch its own τ in the patch rows of the adaLN conditioning. t_adaln is
+        # the unmasked majority's level, so the lead-token conditioning distribution
+        # matches baseline/SiamFlow (see the comment above).
         x_pred, _ = self.net(z_s, t_adaln, labels_dropped,
                              t_tokens=T,
                              capture_feat_layer=self.cross_ts_align_layer)
@@ -1663,6 +2234,101 @@ class Denoiser(nn.Module):
                 't_gap_mean': (t_clean - t_noisy).mean().detach(),
                 'tau_marginal_mean': T.mean().detach(),
                 'adaln_t_mean': t_adaln.mean().detach(),
+            },
+        }
+        return total_loss, extras
+
+    def _forward_selfflow_paper(self, x, labels):
+        """Self-Flow as in the VERIFIED reference implementation, line for line.
+
+        Source: forever208/jit_test@JiT_self_flow (Denoiser.forward_self_flow +
+        imagenet256_self_flow.sh). Kept as its own forward so the reference recipe is
+        reproducible without inheriting our xts head: plain Linear-SiLU-Linear projector
+        on the student, teacher = deepcopy'd backbone under EMA(0.9999), loss = 1 - cos,
+        no predictor and no VICReg term, layer pair from depth ratios (0.3 / 0.7).
+
+        Differences from _forward_selfflow_rep, which is our own arm: that one runs the
+        conv-proj + spatial-norm alignment head, a t-conditioned predictor, and a VICReg
+        variance term, and can take a stop-grad teacher. Use this forward when the
+        question is "does the published method work here", and that one when the
+        question is "does it beat SiamFlow on a matched head".
+
+        JiT inverts the paper's t (here t=1 is CLEAN), so the paper's τ_min — the
+        cleaner of the two draws, which the teacher sees — is max(t, s).
+        """
+        labels_dropped = self.drop_labels(labels) if self.training else labels
+        bsz = x.size(0)
+        P = self.net.patch_size
+        G = x.size(-1) // P
+        N = G * G
+
+        # Paper §3.3 steps 1-3: two independent draws, a mask at ratio R_M, and the
+        # per-token τ that takes s on the masked set and t elsewhere. t and s are
+        # EXCHANGEABLE here (no min/max), which is what preserves the per-token marginal
+        # timestep distribution — the property the paper names as Dual-Timestep
+        # Scheduling's central virtue.
+        t = self.sample_t(bsz, device=x.device)
+        s = self.sample_t(bsz, device=x.device)
+        mask = torch.rand(bsz, N, device=x.device) < self.selfflow_mask_ratio
+        tau = torch.where(mask, s.unsqueeze(1), t.unsqueeze(1))                  # (B, N)
+        # τ -> pixel space (token n covers its PxP block; row-major, matching
+        # x_embedder's flatten(2).transpose(1,2) and unpatchify).
+        tau_img = tau.view(bsz, 1, G, G).repeat_interleave(P, dim=2).repeat_interleave(P, dim=3)
+
+        # Paper Eq. 5: ONE x_1 (noise draw) shared by both views, so student and teacher
+        # differ only by the per-token timestep.
+        e = torch.randn_like(x) * self.noise_scale
+        z_s = tau_img * x + (1 - tau_img) * e
+
+        t_clean = torch.maximum(t, s)                    # paper τ_min -> teacher level
+        t_clean_img = t_clean.view(-1, *([1] * (x.ndim - 1)))
+        z_t = t_clean_img * x + (1 - t_clean_img) * e
+
+        # Student: heterogeneous per-token τ through adaLN; the lead tokens take the
+        # scalar base t (the reference's `context_t`).
+        x_pred, _ = self.net(z_s, t, labels_dropped, t_tokens=tau,
+                             capture_feat_layer=self.selfflow_student_layer)
+        feat_s = self.net._last_feat
+
+        # L_gen: per-token velocity MSE, i.e. ((x - x_pred)/(1-τ))^2 at each token's own
+        # τ, so no token loses its FM target.
+        denom = (1 - tau_img).clamp_min(self.t_eps)
+        fm_loss_per_sample = (((x - x_pred) / denom) ** 2).mean(dim=(1, 2, 3))
+        fm_loss = fm_loss_per_sample.mean()
+
+        # Student head before the teacher forward, so DDP's gradient buckets are built
+        # in a fixed order (same reason as _forward_cross_timestep).
+        p_s = self.selfflow_projector(feat_s)
+
+        self.teacher_net.eval()
+        with torch.no_grad():
+            self.teacher_net(z_t, t_clean, labels_dropped,
+                             capture_feat_layer=self.selfflow_teacher_layer)
+            p_t = self.teacher_net._last_feat.detach()
+
+        # Paper Eq. 6/7. Cosine on raw features (no projector on the teacher side): the
+        # EMA teacher is the anti-collapse mechanism, which is why there is no VICReg
+        # term here.
+        rep_loss = (1 - F.cosine_similarity(p_s.float(), p_t.float(), dim=-1)).mean()
+        total_loss = fm_loss + self.selfflow_lambda_rep * rep_loss
+
+        with torch.no_grad():
+            p_s_std = p_s.float().reshape(-1, p_s.size(-1)).std(dim=0).mean()
+
+        extras = {
+            'denoise_loss': fm_loss.detach(),
+            't_per_sample': t_clean.detach(),
+            'loss_per_sample': fm_loss_per_sample.detach(),
+            '_log': {
+                'fm_loss': fm_loss.detach(),
+                'ssl_loss': rep_loss.detach(),
+                'p_s_std': p_s_std.detach(),
+                'mask_frac': mask.float().mean().detach(),
+                'tau_marginal_mean': tau.mean().detach(),
+                't_clean_mean': t_clean.mean().detach(),
+                # Reference's "teacher_advantage": how much cleaner the teacher's view
+                # is than the student's, averaged over tokens.
+                'teacher_advantage': (t_clean.unsqueeze(1) - tau).mean().detach(),
             },
         }
         return total_loss, extras
@@ -2091,7 +2757,7 @@ class Denoiser(nn.Module):
     def generate(self, labels):
         device = labels.device
         bsz = labels.size(0)
-        z = self.noise_scale * torch.randn(bsz, 3, self.img_size, self.img_size, device=device)
+        z = self.noise_scale * torch.randn(bsz, self.gen_channels, self.img_size, self.img_size, device=device)
         timesteps = torch.linspace(0.0, 1.0, self.steps+1, device=device).view(-1, *([1] * z.ndim)).expand(-1, bsz, -1, -1, -1)
 
         if self.method == "euler":
@@ -2266,6 +2932,16 @@ class Denoiser(nn.Module):
         # then leave alone (matches SRA: "α=0.9999 unchanged works surprisingly well").
         if getattr(self, 'cross_ts_use_ema_teacher', False):
             decay = self.cross_ts_ema_decay
+            for tp, sp in zip(self.teacher_net.parameters(), self.net.parameters()):
+                tp.detach().mul_(decay).add_(sp.detach(), alpha=1.0 - decay)
+            for tb, sb in zip(self.teacher_net.buffers(), self.net.buffers()):
+                tb.copy_(sb)
+
+        # Self-Flow reference head: same EMA teacher, its own decay flag. Separate
+        # branch (not an `or`) because the two paths are mutually exclusive by
+        # construction and read different decays.
+        if getattr(self, 'selfflow_paper_head', False):
+            decay = self.selfflow_ema_decay
             for tp, sp in zip(self.teacher_net.parameters(), self.net.parameters()):
                 tp.detach().mul_(decay).add_(sp.detach(), alpha=1.0 - decay)
             for tb, sb in zip(self.teacher_net.buffers(), self.net.buffers()):
