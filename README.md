@@ -96,21 +96,10 @@ python sample.py \
 
 Sampling uses 50 Heun steps (final step Euler), CFG 2.4 on the open interval (0.1, 1), and the sampling-EMA weights. Labels cycle through the 1,000 classes, giving 50 images per class at 50,000 images. The script writes PNGs; benchmark metric computation is not bundled with this minimal training release.
 
-## Paper
-
-Read the [preprint PDF](paper/siamflow.pdf). The non-anonymous preprint source is in [`paper/main.tex`](paper/main.tex), with all referenced figures and a prebuilt bibliography (`main.bbl`). Select `main.tex` as the root document in Overleaf. With a local TeX installation:
-
-```bash
-cd paper
-latexmk -pdf main.tex
-```
-
-The template is adapted for a preprint and does not assert conference acceptance. Affiliations follow RiT: Mila–Québec AI Institute, UdeM (Le Zhang and Aishwarya Agrawal); Utrecht University (Ning Mang); Canada CIFAR AI Chair (Aishwarya Agrawal).
-
 ## Validation
 
 The extracted training objectives were checked against the source implementation on small CPU models: all three losses and parameter gradients matched within numerical tolerance. Activation checkpointing, uniform scalar/per-token timestep equivalence, sampling and two-process CPU DDP updates were also checked. These are software checks; this release has not been retrained for 600 epochs or validated on a multi-GPU CUDA node.
 
 ## Acknowledgments and license
 
-The backbone and utilities derive from [JiT](https://github.com/LTH14/JiT), with its original MIT license retained in [`LICENSE`](LICENSE). JiT builds on [SiT](https://github.com/willisma/SiT) and [LightningDiT](https://github.com/hustvl/LightningDiT). The center crop follows [ADM](https://github.com/openai/guided-diffusion). The Self-Flow port follows the JiT implementation referenced in the paper. Bibliographic references for SRA, Self-Flow and JiT are included in the paper. The code license does not assign a license to the manuscript or third-party figures/templates.
+The backbone and utilities derive from [JiT](https://github.com/LTH14/JiT), with its original MIT license retained in [`LICENSE`](LICENSE). JiT builds on [SiT](https://github.com/willisma/SiT) and [LightningDiT](https://github.com/hustvl/LightningDiT). The center crop follows [ADM](https://github.com/openai/guided-diffusion). The Self-Flow port follows the JiT implementation referenced in the paper.

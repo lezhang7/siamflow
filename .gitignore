@@ -7,8 +7,4 @@ data/
 *.pth
 *.pt
 .DS_Store
-paper/*.aux
-paper/*.log
-paper/*.blg
-paper/*.out
-paper/main.pdf
+paper/
