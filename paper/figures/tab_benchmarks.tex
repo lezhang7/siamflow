@@ -1,7 +1,7 @@
 \begin{table}[t]
 \centering\footnotesize
 \setlength{\tabcolsep}{2.6pt}\renewcommand{\arraystretch}{0.96}
-\caption{\textbf{ImageNet generation with classifier-free guidance.} Left: published results. Right: our 600-epoch runs and PixelREPA. $^{\dagger}$Published; protocols differ. $^{\S}$JiT adaptation with EMA. Parameters exclude external encoders/autoencoders. Bold: best FID without an external encoder per block.}
+\caption{\textbf{ImageNet generation with classifier-free guidance.} Left: published results. Right: our 600-epoch runs and PixelREPA. PixelREPA uses a frozen external DINOv2 semantic encoder during training \citep{pixelrepa2025}. $^{\dagger}$Published; protocols differ. $^{\S}$JiT adaptation with EMA. Parameters exclude external encoders/autoencoders. Bold: best FID without an external encoder per block.}
 \label{tab:benchmarks}\label{tab:scope}
 \begin{tabular}{lrrrr@{\hspace{10pt}}lrrr}
 \toprule
@@ -13,7 +13,7 @@ SiT-XL/2$^{\dagger}$ & 1400 & 675M & 2.06 & 270.3 & SRA recipe\rlap{$^{\S}$} & 4
 REPA, SiT-XL/2$^{\dagger}$ & 800 & 675M & 1.42 & 305.7 & Self-Flow recipe\rlap{$^{\S}$} & 459M & 2.46 & 266.8\\
 \grouphead{5}{l@{\hspace{10pt}}}{Pixel space, $256\times256$} & SiamFlow + EMA teacher & 459M & 2.33 & 292.5\\
 PixelFlow-XL$^{\dagger}$ & 320 & 677M & 1.98 & 282.1 & \cellcolor{cHi}SiamFlow & \cellcolor{cHi}459M & \cellcolor{cHi}\best{2.13} & \cellcolor{cHi}291.6\\
-PixNerd-XL$^{\dagger}$ & 320 & 700M & 1.93 & 298.0 & PixelREPA$^{\dagger}$ & 459M & 2.11 & 309.5\\
+PixNerd-XL$^{\dagger}$ & 320 & 700M & 1.93 & 298.0 & PixelREPA (DINOv2)$^{\dagger}$ & 459M & 2.11 & 309.5\\
 EPG-XXL/16$^{\dagger}$ & 600 & 789M & 1.81 & 294.6 & \grouphead{4}{@{}l}{JiT-XL/16, $256\times256$}\\
 PixelDiT-XL$^{\dagger}$ & 320 & 797M & 1.61 & 292.7 & Baseline JiT & 676M & 2.07 & 284.4\\
 JiT-G/16$^{\dagger}$ & 600 & 2B & 1.82 & 292.6 & \cellcolor{cHi}SiamFlow & \cellcolor{cHi}676M & \cellcolor{cHi}\best{1.96} & \cellcolor{cHi}307.0\\
