@@ -5,6 +5,12 @@ Le Zhang · Ning Mang · Aishwarya Agrawal
 
 Minimal PyTorch training code for SiamFlow and the paper's JiT implementations of SRA and Self-Flow. The release contains three fixed JiT-L/16 recipes on ImageNet 256 × 256, with independent launch scripts. Ablation and diagnostic pipelines are omitted.
 
+![Figure 1: SiamFlow shares one online backbone across two views; ImageNet-256 JiT-L/16 generation results.](assets/figure1-overview.png)
+
+**Figure 1 — Overview.** SiamFlow aligns two noisy views using the current generator. On ImageNet 256 × 256 with JiT-L/16, it achieves FID **2.13**, compared with **2.39** for the unaligned baseline. The plot shows the paper's recipe comparisons after 600 epochs.
+
+[Setup](#setup) · [Train](#train) · [How it works](#how-it-works) · [Sample](#sample)
+
 ## Setup
 
 Use Python 3.10–3.12 and NVIDIA GPUs with CUDA support. Install PyTorch for your CUDA environment, then the remaining dependencies:
@@ -65,6 +71,16 @@ python train.py --help
 ```
 
 Checkpoints are saved every 5 epochs and at the end, with model, optimizer, sampling EMA, training teacher (where applicable), epoch and RNG state. `checkpoint-last.pth` is atomically replaced. Resume expects this release's checkpoint format. Each run writes its configuration and training losses to its output directory. Use separate output directories for separate runs.
+
+## How it works
+
+![Figure 2: Published SRA and Self-Flow designs use EMA teachers, while SiamFlow shares an online backbone and projector.](assets/figure2-self-alignment.png)
+
+**Figure 2 — Self-alignment designs.** SiamFlow uses an online teacher, a shared projector, token standardization and a student predictor. Dashed paths stop gradients. Panels (a) and (b) show the published SRA and Self-Flow designs; the JiT adaptations implemented here are specified in the configuration table below.
+
+![Figure 3: SiamFlow training graph, aligning block-4 student features to block-18 stop-gradient targets from a cleaner view.](assets/figure3-training.png)
+
+**Figure 3 — Training graph.** The two views share backbone weights. Student features from block 4 predict stop-gradient targets from block 18 of a cleaner view, alongside the flow-matching loss. The alignment head is discarded after training, so sampling uses the JiT backbone alone.
 
 ## Method configurations
 
