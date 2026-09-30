@@ -2,7 +2,8 @@
 import argparse
 from pathlib import Path
 import torch
-from torchvision.utils import save_image
+import numpy as np
+from PIL import Image
 from denoiser import sample
 from model_jit import build_jit
 
@@ -19,6 +20,8 @@ def main():
     args = p.parse_args()
     if min(args.num_images, args.batch_size, args.steps) < 1:
         p.error('Image count, batch size and steps must be positive')
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        p.error('Output directory must be empty to avoid mixing image sets')
     if not torch.cuda.is_available():
         raise RuntimeError('Sampling requires an NVIDIA CUDA GPU')
     torch.manual_seed(args.seed)
@@ -28,11 +31,13 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for start in range(0, args.num_images, args.batch_size):
         end = min(start + args.batch_size, args.num_images)
-        labels = torch.arange(start, end, device='cuda') % 1000
+        labels = torch.arange(start, end, device='cuda') * 1000 // args.num_images
         with torch.autocast('cuda', dtype=torch.bfloat16):
             images = sample(net, labels, args.steps, args.cfg)
         for index, image in enumerate(images, start):
-            save_image((image.float().clamp(-1, 1) + 1) / 2, args.output_dir / f'{index:06d}.png')
+            pixels = ((image.float() + 1) / 2).cpu().permute(1, 2, 0).numpy()
+            pixels = np.round(np.clip(pixels * 255, 0, 255)).astype(np.uint8)
+            Image.fromarray(pixels).save(args.output_dir / f'{index:06d}.png')
         print(f'{end}/{args.num_images}', flush=True)
 
 

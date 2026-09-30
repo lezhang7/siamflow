@@ -9,7 +9,7 @@ Minimal PyTorch training code for SiamFlow and the paper's JiT implementations o
 
 **Figure 1 — Overview.** SiamFlow aligns two noisy views using the current generator. On ImageNet 256 × 256 with JiT-L/16, it achieves FID **2.13**, compared with **2.39** for the unaligned baseline. The plot shows the paper's recipe comparisons after 600 epochs.
 
-[Setup](#setup) · [Train](#train) · [How it works](#how-it-works) · [Sample](#sample)
+[Setup](#setup) · [Train](#train) · [How it works](#how-it-works) · [Evaluation](#evaluation)
 
 ## Setup
 
@@ -76,45 +76,47 @@ Checkpoints are saved every 5 epochs and at the end, with model, optimizer, samp
 
 ![Figure 2: Published SRA and Self-Flow designs use EMA teachers, while SiamFlow shares an online backbone and projector.](assets/figure2-self-alignment.png)
 
-**Figure 2 — Self-alignment designs.** SiamFlow uses an online teacher, a shared projector, token standardization and a student predictor. Dashed paths stop gradients. Panels (a) and (b) show the published SRA and Self-Flow designs; the JiT adaptations implemented here are specified in the configuration table below.
+**Figure 2 — Self-alignment designs.** SiamFlow uses an online teacher, a shared projector, token standardization and a student predictor. Dashed paths stop gradients. Panels (a) and (b) show the published SRA and Self-Flow designs; the SRA adaptation implemented here retains a shared projector and a timestep-conditioned predictor.
 
 ![Figure 3: SiamFlow training graph, aligning block-4 student features to block-18 stop-gradient targets from a cleaner view.](assets/figure3-training.png)
 
 **Figure 3 — Training graph.** The two views share backbone weights. Student features from block 4 predict stop-gradient targets from block 18 of a cleaner view, alongside the flow-matching loss. The alignment head is discarded after training, so sampling uses the JiT backbone alone.
 
-## Method configurations
+## Evaluation
 
-| Setting | SiamFlow | SRA on JiT (adapted) | Self-Flow on JiT |
-|---|---|---|---|
-| Training teacher backbone | Current online backbone | EMA, decay 0.9999 | EMA, decay 0.9999 |
-| Student → teacher block (one-based) | 4 → 18 | 6 → 16 | 7 → 17 |
-| Alignment weight | 0.5 | 0.2 | 0.8 |
-| Projector | Shared 1×1–GELU–3×3–LN | Shared Linear–GELU–Linear–LN | Student Linear–SiLU–Linear |
-| Predictor | Student, conditioned on both timesteps | Student, conditioned on both timesteps | None |
-| Token standardization | Yes | No | No |
-| Variance loss weight | 1.0 | 0 | 0 |
-| Noise across views | Independent | Shared | Shared |
-| Teacher timestep | Student + uniform gap, cap 1.0 | Student + uniform gap, cap 0.2 | Cleaner of two independent draws |
-| Dual-timestep token mask | None | None | Bernoulli probability 0.25 |
+Generate **50,000 images** and compute **FID and Inception Score (IS)** from any of the three methods' checkpoints:
 
-The SRA script implements the **adapted SRA recipe evaluated in this paper**, including its shared projector and timestep-conditioned predictor. Self-Flow uses its separate student projection head and per-token timestep conditioning through JiT's adaLN. In all recipes, a larger timestep means a cleaner view. The generation loss is velocity MSE derived from clean-image prediction, with denominator `max(1 − t, 0.05)`.
+```bash
+bash scripts/evaluate.sh outputs/siamflow/checkpoint-last.pth
+# The same entry point accepts SRA and Self-Flow checkpoints:
+# bash scripts/evaluate.sh outputs/sra/checkpoint-last.pth
+# bash scripts/evaluate.sh outputs/selfflow/checkpoint-last.pth
+```
 
-The sampling EMA is separate from the training teacher. All three methods maintain a sampling-EMA backbone with decay 0.9999. Alignment heads are used during training; generation uses the JiT backbone.
+The script downloads JiT's ImageNet-256 reference statistics on first use, samples images, then writes `metrics.json` alongside the sample directory. It uses the [JiT torch-fidelity fork](https://github.com/LTH14/torch-fidelity) installed by `requirements.txt`. Inception weights are downloaded automatically on first evaluation.
 
-## Sample
+Sampling uses the **sampling-EMA backbone** (decay 0.9999), 50 Heun steps with a final Euler step, and CFG 2.4 on the open interval (0.1, 1). Labels are balanced across 1,000 classes, with 50 images per class. The sampling EMA is separate from the EMA teacher used during training by SRA and Self-Flow.
+
+Set the output directory or batch size as needed; each sampling invocation requires an empty image directory:
+
+```bash
+OUTPUT_DIR=outputs/siamflow/eval BATCH_SIZE=32 \
+  bash scripts/evaluate.sh outputs/siamflow/checkpoint-last.pth
+```
+
+The two Python entry points can also be run separately:
 
 ```bash
 python sample.py \
   --checkpoint outputs/siamflow/checkpoint-last.pth \
-  --output-dir samples/siamflow \
-  --num-images 50000 --batch-size 64
+  --output-dir samples/siamflow --num-images 50000 --batch-size 64
+python evaluate.py \
+  --images samples/siamflow \
+  --fid-statistics-file fid_stats/jit_in256_stats.npz \
+  --output outputs/siamflow/metrics.json
 ```
 
-Sampling uses 50 Heun steps (final step Euler), CFG 2.4 on the open interval (0.1, 1), and the sampling-EMA weights. Labels cycle through the 1,000 classes, giving 50 images per class at 50,000 images. The script writes PNGs; benchmark metric computation is not bundled with this minimal training release.
-
-## Validation
-
-The extracted training objectives were checked against the source implementation on small CPU models: all three losses and parameter gradients matched within numerical tolerance. Activation checkpointing, uniform scalar/per-token timestep equivalence, sampling and two-process CPU DDP updates were also checked. These are software checks; this release has not been retrained for 600 epochs or validated on a multi-GPU CUDA node.
+`sample.py` generates PNGs; `evaluate.py` scores an existing image directory without resampling. Evaluation runs separately from training. The default metric check requires exactly 50,000 PNGs; smaller counts may be supplied with `--num-images` for smoke checks, but are not comparable to the reported FID-50K results. For an offline environment, provide the reference file through `FID_STATISTICS_FILE` and pass `--inception-weights` to `evaluate.py`.
 
 ## Acknowledgments and license
 
