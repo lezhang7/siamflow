@@ -1,0 +1,352 @@
+\section{Implementation details}
+\label{app:impl}
+
+This section specifies the models, training objectives, and evaluation protocol used in the
+main experiments. Code and configuration files will be released.
+
+\paragraph{Backbone.}
+JiT \citep{jit2025}, a diffusion transformer on RGB with no autoencoder. Depth / width / heads / patch:
+B/16 $12$ / $768$ / $12$ / $16$; L/16 $24$ / $1024$ / $16$ / $16$; L/32 $24$ / $1024$ / $16$ / $32$;
+XL/16 $28$ / $1152$ / $16$ / $16$; the latent control is L/2, $24$ / $1024$ / $16$ / $2$. The FFN is
+SwiGLU at \texttt{mlp\_ratio} $4$, normalization is RMSNorm with QK-norm, and position information is
+a fixed 2-D sin-cos embedding plus RoPE. Conditioning enters as $32$ in-context tokens, repeated
+class embeddings with learned position embeddings, inserted from block $8$ at L/16 (block $4$ at
+B/16, block $9$ at XL/16). There are no dedicated register tokens. The patch embedding is a two-stage
+bottleneck convolution with bottleneck width $128$.
+
+\paragraph{Optimization.}
+AdamW \citep{loshchilov2017decoupled}, based on Adam \citep{kingma2014adam}, with $\beta = (0.9, 0.95)$, PyTorch default $\epsilon$. Base learning rate $5\times10^{-5}$, scaled
+as $\text{blr} \times \text{global batch} / 256$, giving $2.0\times10^{-4}$ at global batch $1024$.
+Constant schedule after a linear warmup of $5$ epochs applied per iteration. Weight decay is $0$. Gradient clipping $1.0$ at B/16, L/16, XL/16 and in latents; disabled in the
+$512{\times}512$ runs. \texttt{bfloat16} autocast with the attention $QK^{\top}$ product forced to
+fp32. Eight GPUs, per-GPU batch $128$, global batch $1024$, $600$ epochs. Label dropout $0.1$.
+Projection dropout $0$ at L/16 and L/32, $0.2$ at XL/16. Gradient checkpointing is on for the XL/16
+and Self-Flow runs and off for the L/16 runs reported here.
+
+\paragraph{EMA teacher implementation.}
+The teacher backbone is updated after each optimization step as
+$\bar\theta\leftarrow\alpha\bar\theta+(1-\alpha)\theta$, with $\alpha=0.9999$ unless otherwise
+specified. Backbone buffers are copied from the student. The projector remains shared,
+the predictor remains student-only, and teacher features are computed without gradients.
+Neither the projector nor the predictor has a separate EMA copy.
+
+\paragraph{Sampling weights.}
+Every model is evaluated using sampling-EMA weights with decay $0.9999$, including models
+trained with an online teacher. Sampling EMA is distinct from the teacher backbone used
+for alignment. The online teacher uses the current student backbone without gradients;
+the EMA teacher uses the averaged backbone described above.
+
+\paragraph{Flow parameterization and the timestep pair.}
+$z_\tau = \tau x_0 + (1-\tau)\epsilon$ with velocity target $(x_0 - z_\tau)/\max(1-\tau, \tau_{\min})$
+and $\tau_{\min} = 5\times10^{-2}$. Timesteps are drawn as $\tau = \sigma(u)$, $u \sim
+\mathcal{N}(P_{\mathrm{mean}}, P_{\mathrm{std}}^2)$ with $P_{\mathrm{mean}} = -0.8$ and
+$P_{\mathrm{std}} = 0.8$. For a pair, $t_s$ is drawn from that distribution, then $\text{gap} \sim
+U(0,1)\cdot\min(t^{\max}_{\mathrm{gap}}, 1-t_s)$ and $t_t = \min(t_s + \text{gap}, 1)$. The default
+$t^{\max}_{\mathrm{gap}}$ is $1.0$, the full range; the ablation row in \Cref{tab:abl_head} sets it to
+$0.2$. The two views take independent noise draws by default; the label-dropout mask is drawn once
+and shared between them.
+
+
+\paragraph{Projection head.}
+The shared convolutional projector consists of Conv2d$(1024\to1024,k=1)$, GELU,
+Conv2d$(1024\to1024,k=3,\mathrm{pad}=1)$, and LayerNorm$(1024)$.
+The alternative MLP is Linear, GELU, Linear, LayerNorm, with width 1024.
+LN normalizes channels within each token; token standardization normalizes spatial tokens within
+each image and channel. Across-token variance can decrease even when LN is present.
+The predictor is downstream of both operations, so its output norm is a separate statistic.
+The standardization is
+computed in fp32 with the standard deviation clamped at $10^{-4}$. The predictor runs on the student
+side only: \texttt{Linear}$(1024{+}512 \to 1024)$, GELU, \texttt{Linear}$(1024\!\to\!1024)$, GELU,
+\texttt{Linear}$(1024\!\to\!1024)$, where the $512$ is the concatenation of two $256$-dimensional
+sinusoidal timestep embeddings of $t_s$ and $t_t$, broadcast over tokens. The alignment loss is a
+per-token negative cosine with normalization $\epsilon = 10^{-6}$, weight $\lambda = 0.5$. The
+variance term takes the standard deviation over the flattened $(B\!\cdot\!N, D)$ projections as
+$\sqrt{\mathrm{var} + 10^{-4}}$ and applies $\mathrm{ReLU}(\gamma - \mathrm{std})$ with $\gamma = 1$
+and $\lambda_{\mathrm{var}} = 1$.
+
+\paragraph{Sampling and evaluation.}
+Heun \citep{karras2022edm} with $50$ steps on a uniform grid in $\tau$, the last segment Euler.
+Classifier-free guidance \citep{ho2022cfg} at $2.4$ for L/16 at $256{\times}256$, $2.9$ for B/16,
+$2.2$ for XL/16, $2.5$ for L/32 at $512{\times}512$, and $2.4$ for the L/2 latent pair,
+applied on the interval $\tau \in (0.1, 1.0)$
+and set to $1.0$ outside it. FID \citep{heusel2017fid} and Inception Score \citep{salimans2016improved} over $50{,}000$ samples
+with equal counts per class, against precomputed reference statistics for the matching resolution.
+
+\paragraph{Data.}
+ImageNet-1k \citep{deng2009imagenet} train split, ADM center crop, random horizontal flip, pixels
+scaled to $[-1, 1]$. No other augmentation. The latent control encodes with
+\texttt{stabilityai/sd-vae-ft-ema}, scale factor $0.18215$, taking a posterior sample rather than the
+mode.
+
+\paragraph{Adaptations of prior work.}
+\emph{SRA recipe} \citep[App.~C and App.~F]{sra2025}: layer pair $6 \to 16$, $\lambda = 0.2$, no variance
+term, EMA teacher at $0.9999$, shared
+noise draw between the two views, $t^{\max}_{\mathrm{gap}} = 0.2$, shared MLP + LN projector, predictor
+retained. Published SRA uses a student-only trainable MLP with no teacher projector
+\citep[Fig.~3]{sra2025}. Our adaptation uses the shared MLP + LN projector and a separate
+student predictor defined above. 
+The layer pair, the loss weight and the noise draw are read
+from the official implementation rather than from the published description.
+The online control in \Cref{sec:exp:sra} uses current rather than EMA backbone weights
+for the target, retaining the shared projector and all other settings.
+\emph{Self-Flow recipe} \citep[App.~A.3]{selfflow2026}: the official head, with student and teacher blocks
+set by depth ratios $0.3$ and $0.7$,
+so blocks $7$ and $17$ at depth $24$; mask ratio $0.25$; representation loss weight $0.8$;
+teacher EMA $0.9999$; one noise draw shared between the two views. Per-token timesteps are drawn by
+sampling $t$ and $s$ independently from $p(\tau)$ and setting $\tau_n = s$ on masked tokens and $t$
+elsewhere, with no ordering imposed, while the teacher sees a uniform input at the cleaner of the two
+levels \citep[\S3.4]{selfflow2026}, which in our convention is $\max(t, s)$. The remaining
+details --- that the per-token level enters through adaLN, and that the official projector is
+\texttt{Linear}, SiLU, \texttt{Linear}, with no projector on the teacher side, no predictor and no
+variance term --- are read from the official implementation rather than from the source paper. The mask comparison evaluates this JiT adaptation under matched settings.
+
+
+\section{Testing token-level noise masking in pixel space}
+\label{app:mask}
+Self-Flow applies two noise levels to different tokens of the same student input. We test
+whether this augmentation helps our JiT adaptation by comparing masked and uniform inputs
+at two model sizes, keeping the EMA teacher, head, and evaluation settings fixed within
+each comparison.
+
+\input{figures/tab_mask_scales}
+
+Removing the mask lowers FID from $2.46$ to $2.28$ on L/16 and from $3.74$ to $3.51$
+on B/16 (\Cref{tab:mask_scales}). Thus, token-level masking is not beneficial in these
+pixel-space comparisons. The experiment tests the input-noise mask; it does not test
+attention separation.
+
+\section{Detailed standardization and depth ablations}
+\label{app:ablation_values}
+This section provides the values underlying \Cref{fig:ablations}. The standardization
+experiment isolates centering and rescaling using the same MLP + LN projector and
+$200$-epoch budget. Rescaling gives most of the FID improvement, and full standardization
+performs best (\Cref{tab:decomp}). The depth experiment holds one branch's feature depth
+fixed while varying the other for $600$ epochs. Blocks $4\to18$ give the lowest FID in
+this sweep (\Cref{tab:abl_layers}).
+
+\input{figures/tab_decomp}
+
+\input{figures/tab_abl_layers}
+
+\FloatBarrier
+\section{Does cross-noise image retrieval predict generation quality?}
+\label{app:matched_quality}
+
+
+\paragraph{Question.}
+This section gives the retrieval protocol and controls for \Cref{sec:diagnostics}, which
+compares cross-noise image identification with generation FID.
+
+\paragraph{What Recall@1 measures.}
+For each of $1{,}024$ validation images, we create two independently noised views at different
+noise levels. One view is a query; the other is placed in a candidate set containing one view
+of every image. We rank the candidates by cosine similarity of their mean-pooled,
+L2-normalized backbone features. A query succeeds if its top-ranked candidate comes from the
+same original image. Recall@1 is the percentage of successful queries, so higher values
+indicate better recognition of image identity across noise. It is distinct from the
+precision/recall metric used to evaluate generated-image distributions.
+
+We use noise levels $t\in\{0.1,0.3,0.5,0.7,0.9\}$ and average over the $20$ ordered pairs
+of distinct levels. Baseline JiT and the online- and EMA-trained models all use sampling-EMA
+weights and null class conditioning. We compare retrieval and FID at the same checkpoints,
+saved every $100$ epochs from $100$ to $500$. The diagnostic uses checkpoints from a
+separate online training run with the SiamFlow configuration; these are not the run
+used to report the main $2.13$ result.
+
+\paragraph{Result.}
+\textbf{Better cross-noise retrieval does not imply better generation.} At every measured
+checkpoint, the EMA-trained model has the highest block-4 Recall@1, while the online-trained
+model has the lowest FID (\Cref{fig:retrieval}). At epoch $500$, online and EMA obtain
+Recall@1 of $41.8\%$ and $57.6\%$, respectively, but FID of $2.30$ and $2.37$.
+Across all four depths and five checkpoints, EMA has higher Recall@1 in $19/20$
+comparisons under both the original and mean-subtracted protocols. The exception is
+block $12$ at checkpoint $100$: online versus EMA is $43.72\%$ versus $43.39\%$
+without mean subtraction, and $71.18\%$ versus $70.53\%$ with it.
+
+\paragraph{Evaluation protocol and checks.}
+FID uses $50{,}000$ generated samples, CFG $2.4$, and $50$ Heun steps at each saved
+checkpoint. These fixed-checkpoint values are distinct from the minimum-FID comparisons
+in the main text. \Cref{tab:retrieval_ckpt} gives all points in \Cref{fig:retrieval}.
+To check whether the result depends on feature extraction, we also subtract the mean
+feature at each noise level before normalization or use true class labels in place of
+null conditioning. At checkpoint $500$, EMA retains higher Recall@1 than online at all four measured depths
+under both variants (\Cref{tab:retrieval_robust}).
+
+\input{figures/tab_retrieval_ckpt}
+
+\input{figures/tab_retrieval_robust}
+
+\section{A conditional-expectation view of the two objectives}
+\label{app:cond_exp}
+This section proves the characterization in \Cref{sec:method:view} and gives the details behind its
+uses. We write $z_t=tx_0+(1-t)\epsilon$ with large $t$ cleaner, fix the timesteps $t_s<t_t$ and the
+class condition $c$, and write $\mathcal C=(z_s,t_s,t_t,c)$ for the information available to the
+student, with $z_s=z_{t_s}$. The noise used to construct the teacher view $z_{t_t}$ is independent of the
+student's noise and of $x_0$.
+
+\paragraph{Flow matching.}
+The loss is $w(t_s)\,\lVert F(z_s,t_s,c)-x_0\rVert^2$ with $w(t_s)=\max(1-t_s,t_{\min})^{-2}$, a
+constant once $t_s$ is fixed, so the pointwise minimizer is $F^\star=\mathbb E[x_0\mid z_s,t_s,c]$ and
+the optimal velocity is $(F^\star-z_s)/\max(1-t_s,t_{\min})$.
+
+\paragraph{Alignment.}
+Fix the target map $\phi$, which comprises the target backbone, the projector, and token
+standardization, and let $U=\phi(z_{t_t})/\lVert\phi(z_{t_t})\rVert$ for one token. For an idealized predictor whose output $q$ can be any function of $\mathcal C$,
+\begin{equation}
+ \mathbb E\big[-\cos(q,U)\mid\mathcal C\big]=-\hat q^{\top}m,\quad m=\mathbb E[U\mid\mathcal C],
+ \qquad
+ \hat q^\star=\frac{m}{\lVert m\rVert}\quad\text{if }m\neq0 ,
+ \label{eq:cos_opt}
+\end{equation}
+since $\hat q^{\top}m$ is maximized over unit vectors by the direction of $m$. Given $x_0$, $t_t$, and
+$c$, the teacher view does not depend on the student's noise, so $z_{t_t}$ and $z_s$ are
+conditionally independent given $(x_0,t_s,t_t,c)$ and the tower property gives
+$m=\mathbb E[\bar U(x_0)\mid\mathcal C]$ with $\bar U(x_0)=\mathbb E[U\mid x_0,t_t,c]$. The optimum is
+therefore the direction of the teacher's normalized feature averaged over the teacher's noise and then
+conditioned on the student's view. If the conditional target direction is non-degenerate, $\lVert m\rVert<1$ and the
+optimal mean cosine is below one. With a shared noise draw the two views are not conditionally
+independent given $x_0$, and the decomposition does not apply.
+
+\paragraph{What the characterization establishes.}
+Flow matching predicts a conditional image mean, whereas cosine alignment predicts the
+direction of a conditional feature mean. These mathematical targets differ, but their form
+alone does not compare generation quality. The retrieval experiment in
+\Cref{app:matched_quality} addresses a separate empirical question using mean-pooled
+backbone features.
+
+\paragraph{Scope of the characterization.}
+The derivation fixes the target map and assumes independently noised views and a predictor
+that can use all of $\mathcal C$. In the implemented model, the predictor receives only
+$p_s,t_s,t_t$, and the target map evolves during training. The result distinguishes the
+two prediction objectives; generation performance is assessed by the experiments.
+
+\paragraph{How much a target change alters the gradient.}
+For fixed $q$ and a unit target $u$ at angle $\varphi\in(0,\pi)$ from $q$, so that $\sin\varphi>0$, the gradient of $-\cos(q,u)$ with respect to $q$ is
+$g(u)=-Pu/\lVert q\rVert$ with $P=I-\hat q\hat q^{\top}$ (\Cref{eq:cosgrad}), and
+$\lVert g(u)\rVert=\sin\varphi/\lVert q\rVert$. For a second unit target $u'$ at
+angle $\delta$ from $u$,
+\begin{equation}
+ \frac{\lVert g(u')-g(u)\rVert}{\lVert g(u)\rVert}=\frac{\lVert P(u'-u)\rVert}{\sin\varphi}
+ \le\frac{\lVert u'-u\rVert}{\sin\varphi}=\frac{2\sin(\delta/2)}{\sin\varphi}\approx\frac{\delta}{\sin\varphi},
+ \label{eq:grad_bound}
+\end{equation}
+The inequality is an equality when $u'-u$ is orthogonal to $\hat q$; the final approximation assumes small $\delta$ in radians. \Cref{tab:cond_exp} measures each term for
+SiamFlow with an EMA teacher where the alignment loss acts, after the projector and token
+standardization. The inputs are $128$ ImageNet validation images with four draws of timestep pairs
+and noise as in training, at the training weights of each checkpoint, and every quantity in a row is
+computed on the same inputs. At every checkpoint, and on all ten fixed $(t_s,t_t)$ pairs from
+$\{0.1,0.3,0.5,0.7,0.9\}$ as well, the exact change of the gradient at the prediction is within
+$0.002$ of $\delta/\sin\varphi$: the difference of the two targets is almost orthogonal to the
+prediction, and the per-token bound is nearly tight in these measurements. Over the tokens of a minibatch the change is
+$0.14$--$0.19$; this quantity is bounded by the largest per-token value of $\delta/\sin\varphi$.
+Through the Jacobians of blocks 1--4 the change is $0.16$--$0.35$, and single minibatches of $32$
+images range from $0.10$ to $0.48$. The bound does not cover these parameter-gradient values, which
+also depend on the Jacobian of the network. On the fixed pairs, $\varphi$ falls from $28$--$42^\circ$ at
+$t_s=0.1$ to $9$--$14^\circ$ for $t_s=0.7$, $t_t=0.9$, where the change at the prediction reaches
+$0.25$--$0.40$.
+
+\begin{table}[htbp]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\caption{\textbf{Target rotation and gradient change on the same inputs.} SiamFlow with an EMA
+teacher; ranges over four draws of timestep pairs as in training. $\delta$: per-token angle between
+the online and the EMA target after the projector and token standardization; $\varphi$: angle
+between the prediction and the EMA target; bound: per-token mean of $\delta/\sin\varphi$ (\Cref{eq:grad_bound}), an upper bound for the token column;
+output: exact relative change of the gradient with respect to the prediction, per token and over a
+minibatch; blocks 1--4: relative change of the alignment gradient with respect to the block
+parameters, median over 16 minibatches, range over the four blocks.}
+\label{tab:cond_exp}
+\begin{tabular}{lcccccc}
+\toprule
+ & & & & \multicolumn{2}{c}{Output} & \\
+\cmidrule(lr){5-6}
+Epoch & $\delta$ & $\varphi$ & Bound & Token & Minibatch & Blocks 1--4\\
+\midrule
+100 & $3.2$--$3.4^\circ$ & $16.7$--$18.7^\circ$ & 0.23--0.24 & 0.23--0.24 & 0.18--0.19 & 0.23--0.35\\
+200 & $3.1$--$3.2^\circ$ & $18.4$--$20.5^\circ$ & 0.19--0.21 & 0.19--0.21 & 0.16--0.18 & 0.18--0.25\\
+300 & $3.1$--$3.2^\circ$ & $19.6$--$21.8^\circ$ & 0.18--0.20 & 0.18--0.20 & 0.15--0.17 & 0.16--0.24\\
+400 & $3.1$--$3.3^\circ$ & $21.4$--$23.7^\circ$ & 0.17--0.18 & 0.17--0.18 & 0.14--0.16 & 0.16--0.22\\
+500 & $3.5$--$3.6^\circ$ & $23.9$--$26.4^\circ$ & 0.16--0.18 & 0.16--0.18 & 0.14--0.16 & 0.18--0.24\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Testing a shorter averaging window.}
+To support \Cref{sec:exp:target_diff}, we repeat the same paired measurements on the run
+with teacher EMA decay $0.99$. The target-angle range falls from $3.1$--$3.6^\circ$ to
+$1.1$--$1.9^\circ$, and the relative parameter-gradient change falls from
+$0.16$--$0.35$ to $0.07$--$0.19$. These ranges summarize checkpoints $100$--$500$ using
+the protocol above. Despite smaller target and gradient differences, FID is $2.29$ versus
+$2.13$ for online alignment (\Cref{tab:ema_decay_main}). Faster averaging reduces the
+measured differences without matching online generation quality.
+
+\FloatBarrier
+\section{Feature rescaling and the variance penalty}
+\label{app:scale}
+This section explains two properties used in \Cref{sec:exp:abl,sec:exp:decomp}: how
+feature rescaling changes the predictor input, and why exact token standardization makes
+the variance penalty constant. The cosine-gradient identity also supplies the starting
+point for the target-sensitivity bound in \Cref{app:cond_exp}.
+
+For nonzero $q$ and $p$, negative cosine similarity has gradient
+\begin{equation}
+ \nabla_q[-\cos(q,p)]=-\frac{1}{\|q\|}\left(\hat p-\cos(q,p)\hat q\right),
+ \qquad \|\nabla_q[-\cos(q,p)]\|=\frac{|\sin\theta|}{\|q\|}.
+ \label{eq:cosgrad}
+\end{equation}
+This identity concerns the predictor output. The gradient reaching backbone parameters additionally
+contains the Jacobians of the predictor, token standardization, projector, and backbone.
+
+
+\paragraph{Local scaling of the projector output.}
+Consider one channel vector $u\in\mathbb R^N$ immediately before token standardization,
+$C=I-\mathbf1\mathbf1^\top/N$, and $s=\sqrt{u^\top C u/(N-1)}$.
+For $s>10^{-4}$, exact arithmetic gives
+\begin{equation}
+ S(u)=Cu/s,\qquad
+ J_S(u)=\frac{C}{s}-\frac{(Cu)(Cu)^\top}{(N-1)s^3}.
+\end{equation}
+For $c>0$ with both standard deviations above the clamp, $S(cu)=S(u)$ and
+$J_S(cu)=J_S(u)/c$. Thus, rescaling removes a positive uniform change in the amplitude
+of the features supplied to the predictor, while centering alone retains that change.
+Because the GELU predictor is not scale-invariant, this is a possible explanation for
+the rescaling benefit in \Cref{sec:exp:decomp}. The identities apply to the feature tensor
+with inactive clamps; they do not assert invariance of the full optimization process.
+
+\paragraph{Variance regularization after token standardization.}
+\label{app:variance}
+The implementation standardizes each image and channel using sample variance over $N$ tokens,
+then computes the variance penalty over $BN$ tokens on each process. With inactive clamps and
+exact arithmetic, each standardized channel has per-image sum zero and sum of squares $N-1$.
+The pooled sample variance is therefore
+\begin{equation}
+ \operatorname{Var}_{b,n}(p_d)=\frac{B(N-1)}{BN-1},\qquad
+ \mathcal V(p)=\max\left(0,1-\sqrt{\frac{B(N-1)}{BN-1}+10^{-4}}\right).
+\end{equation}
+It is constant in upstream parameters under these conditions. For $B=128,N=256$,
+the standard deviation inside the hinge is approximately $0.9981$. Although the hinge
+is active, its upstream gradient is zero because the standardized variance is fixed.
+Active clamps and finite-precision arithmetic can depart from this exact calculation.
+The FID values $2.13$ with the penalty and $2.15$ without it do not measure its gradient
+contribution (\Cref{tab:abl_head}).
+
+\section{Evaluation across model sizes and resolutions}
+\label{app:context}
+\label{app:leaderboard}
+The comparisons in \Cref{sec:exp:latent} test whether the pixel-space alignment gain extends
+to a larger model and higher resolution. The XL/16 pair uses layers $5\to21$ and guidance
+$2.2$; FID improves from $2.07$ to $1.96$. At $512\times512$, the L/32 pair uses guidance
+$2.5$ and improves from $2.67$ to $2.46$ (\Cref{tab:512_baselines}). Both comparisons
+use $600$ epochs and hold the sampling settings fixed within each pair.
+\input{figures/tab_512_baselines}
+
+\paragraph{Checking the guidance choice.}
+A final-checkpoint sweep tests whether the $512\times512$ improvement depends on a
+particular guidance setting. At guidance $2.2$, $2.5$, and $2.8$, Baseline L/32 gives FID
+$2.81$, $2.68$, and $2.74$, while SiamFlow gives $2.58$, $2.47$, and $2.55$.
+SiamFlow improves FID at all three settings, and both models attain their best value at
+the shared guidance $2.5$ in the tested grid $\{1.5,1.9,2.2,2.5,2.8,3.2\}$.
+The sweep uses identical sampling noise at each guidance value within a model.
+
+Applying the same pixel-space alignment settings to SD-VAE latent inputs did not improve
+FID; the effectiveness claims above concern the tested pixel-space models.

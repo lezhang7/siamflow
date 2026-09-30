@@ -1,0 +1,171 @@
+\documentclass{article} % For LaTeX2e
+\usepackage[T1]{fontenc}
+\usepackage{iclr2027_conference,times}
+% Optional math commands from https://github.com/goodfeli/dlbook_notation.
+\input{math_commands.tex}
+
+\usepackage{xcolor}
+\usepackage{hyperref}
+% Coloured link text: citations in blue, cross-references in red, both from the figure palette.
+\definecolor{cCite}{HTML}{2F6690}
+\definecolor{cRef}{HTML}{B0412B}
+\hypersetup{colorlinks=true, citecolor=cCite, linkcolor=cRef, urlcolor=cCite}
+\usepackage{url}
+
+% ===== Packages required by the assembled paper and its figures =====
+\usepackage{graphicx}
+\usepackage{placeins}
+\usepackage{booktabs}
+\usepackage{colortbl}
+% Subtle row/cell emphasis for the best entry, per the table guidelines: restrained highlighting,
+% never many cells. \best{} for the winning number, \hlrow for the row the paper is about.
+\definecolor{cHi}{HTML}{FDE9E3}
+\newcommand{\best}[1]{\textbf{#1}}
+\newcommand{\hlrow}{\rowcolor{cHi}}
+% Group-header rows inside tables (e.g. "Latent space"): light grey band, italic label.
+\definecolor{cGroup}{HTML}{EEF0F2}
+\newcommand{\grouphead}[3]{\multicolumn{#1}{#2}{\cellcolor{cGroup}\textit{#3}}}
+% 解释框使用浅色背景和左侧细线，正文保持与论文一致的字体。
+\usepackage[skins]{tcolorbox}
+\newcommand{\insightbox}[1]{%
+  \begin{tcolorbox}[
+    enhanced, sharp corners, frame hidden, boxrule=0pt,
+    colback=cRef!4!white, coltext=cInk,
+    borderline west={1.2pt}{0pt}{cRef},
+    boxsep=0pt, left=9pt, right=9pt, top=7pt, bottom=7pt,
+    before skip=9pt, after skip=9pt, fontupper=\small,
+    before upper={\textbf{Implications for teacher choice}\par\smallskip}
+  ]
+  #1
+  \end{tcolorbox}%
+}
+\usepackage{multirow}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{xcolor}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{patterns,calc,arrows.meta,positioning,backgrounds,fit}
+\usepackage{enumitem}
+\usepackage{wrapfig}
+\usepackage{microtype}
+\usepackage{caption}
+\captionsetup{font=footnotesize,skip=4pt}
+% Float separation tightened from the class defaults; caption content is unchanged.
+\setlength{\textfloatsep}{7pt plus 2pt minus 2pt}
+\setlength{\floatsep}{7pt plus 2pt minus 2pt}
+\setlength{\intextsep}{7pt plus 2pt minus 2pt}
+
+% \cref / \Cref support (sections use \Cref).
+\usepackage[capitalize]{cleveref}
+
+% Proposition environment (statements in the body, proofs in the appendix).
+\theoremstyle{plain}
+\newtheorem{proposition}{Proposition}
+\newtheorem*{proposition*}{Proposition}
+\newtheorem{lemma}{Lemma}
+\crefname{proposition}{Proposition}{Propositions}
+\Crefname{proposition}{Proposition}{Propositions}
+\crefname{lemma}{Lemma}{Lemmas}
+\Crefname{lemma}{Lemma}{Lemmas}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\crefname{definition}{Definition}{Definitions}
+\Crefname{definition}{Definition}{Definitions}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+\crefname{remark}{Remark}{Remarks}
+\Crefname{remark}{Remark}{Remarks}
+
+% ===== Project macros =====
+% Method name, after SimSiam (Chen & He, 2021): one network with shared weights for both views.
+\newcommand{\method}{SiamFlow}
+
+% ===== Palette used by figures/fig_method.tex and figures/fig_results.tex =====
+% (defined here as well as defensively in the fragments; the fragments use
+%  \definecolor unconditionally, which is idempotent.)
+\definecolor{cInk}{HTML}{1F1F1F}
+\definecolor{cTerracotta}{HTML}{D97757}
+\definecolor{cWarmGray}{HTML}{BFB7AC}
+\definecolor{cSlate}{HTML}{4A6B85}
+\definecolor{cFaint}{HTML}{EFEAE0}
+% Figure style, following 2505.02831v5 (SRA): a closed box frame, a bright saturated pair, a
+% boxed legend inside the plot area, filled markers on every point, a dotted grey grid on both
+% axes, bold axis labels, and no per-point value labels.
+\definecolor{cBase}{HTML}{29ABE2}    % baseline / the comparison  (SRA's sky blue)
+\definecolor{cOurs}{HTML}{F4664A}    % ours / the protagonist     (SRA's coral)
+\definecolor{cThird}{HTML}{D6215F}   % third series when needed   (SRA's crimson)
+\definecolor{cGrey}{HTML}{9A9A9A}
+\pgfplotsset{
+  sra/.style={
+    font=\footnotesize,
+    axis lines=box,
+    axis line style={black,line width=0.6pt},
+    grid=both,
+    grid style={cGrey!45,dotted,line width=0.5pt},
+    tick align=outside,
+    tick style={black,line width=0.5pt,major tick length=2.6pt},
+    label style={font=\small\bfseries},
+    tick label style={font=\scriptsize},
+    title style={font=\small\bfseries,yshift=1pt},
+    legend style={
+      font=\scriptsize\bfseries,
+      draw=black,line width=0.4pt,fill=white,fill opacity=1,
+      at={(0.975,0.975)},anchor=north east,
+      row sep=0.5pt,inner xsep=3pt,inner ysep=2pt,
+    },
+    legend image post style={line width=1.1pt},
+    legend cell align=left,
+  },
+}
+
+\title{Revisiting Momentum Teachers\\for Pixel-Space Generative Self-Alignment}
+
+% Non-anonymous preprint edition.
+\author{Le Zhang$^{1}$ \quad Ning Mang$^{2}$ \quad Aishwarya Agrawal$^{1,3}$\\
+{\normalfont\small $^{1}$Mila -- Qu\'ebec AI Institute, UdeM}\\
+{\normalfont\small $^{2}$Utrecht University \quad $^{3}$Canada CIFAR AI Chair}}
+\iclrfinalcopy
+\hypersetup{pdfauthor={Le Zhang, Ning Mang, Aishwarya Agrawal},
+  pdftitle={Revisiting Momentum Teachers for Pixel-Space Generative Self-Alignment}}
+
+\begin{document}
+
+\maketitle
+\suppressfloats[t] % Keep comparison floats below the title page.
+
+\begin{abstract}
+\input{sections/sec_0_abstract}
+\end{abstract}
+
+\input{figures/wrap_concept_teaser}
+
+\input{figures/wrap_families}
+
+\input{sections/sec_1_intro}
+
+\input{sections/sec_2_related}
+
+\input{sections/sec_3_method}
+
+\input{sections/sec_4_teacher}
+
+\input{sections/sec_5_ablations}
+
+\input{sections/sec_6_experiments}
+
+\FloatBarrier
+\input{sections/sec_7_conclusion}
+
+\input{sections/sec_8_statements}
+
+\clearpage
+\bibliography{iclr2026_conference}
+\bibliographystyle{iclr2027_conference}
+
+\clearpage
+\appendix
+\input{sections/sec_9_appendix}
+
+\end{document}

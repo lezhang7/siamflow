@@ -1,0 +1,20 @@
+\begin{table}[htbp]
+\centering\small
+\setlength{\tabcolsep}{4pt}\renewcommand{\arraystretch}{1.07}
+\caption{\textbf{Standardization components at 200 epochs.} MLP + LN with online targets;
+six evaluations per configuration. Here $u$ is the LN output, $\mu_d,s_d$ are its per-image
+channel statistics across tokens, and $s_{\mathrm{all}}$ is one standard deviation across all
+features of an image. Denominators are clamped at $10^{-4}$.}
+\label{tab:decomp}
+\begin{tabular}{llcc}
+\toprule
+Operation & Output & FID$\downarrow$ & Std., start $\to$ end\\
+\midrule
+Full standardization & $(u-\mu_d)/s_d$ & 2.51 & $0.998\to0.998$\\
+Channel rescaling & $u/s_d$ & 2.70 & $1.03\to1.94$\\
+Scalar rescaling & $u/s_{\mathrm{all}}$ & 2.64 & $0.64\to0.08$\\
+Centring & $u-\mu_d$ & 4.36 & $0.64\to0.01$\\
+No transformation & $u$ & 5.89 & ---\\
+\bottomrule
+\end{tabular}
+\end{table}

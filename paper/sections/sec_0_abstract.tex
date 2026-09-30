@@ -1,0 +1,16 @@
+\providecommand{\method}{SiamFlow}
+Generative self-alignment uses a generator's own features as training targets, typically
+obtained from an exponential-moving-average (EMA) teacher. We revisit whether this momentum
+teacher is necessary for pixel-space generation and introduce SiamFlow, which uses the
+current generator to process both a noisier student view and a cleaner target view.
+A shared projector and a student-only predictor align shallow student features with deeper,
+stop-gradient targets. On ImageNet $256\times256$ with JiT-L/16, SiamFlow achieves FID $2.13$,
+compared with $2.33$ when only the teacher backbone uses EMA weights and $2.39$ without
+alignment. It approaches PixelREPA's reported $2.11$ without an external semantic encoder
+and improves JiT at larger model size and image resolution. Controlled ablations identify
+how variance control, feature rescaling, and alignment depth support online self-alignment.
+Variance regularization improves an unstable online configuration, while faster EMA updates
+reduce target differences without closing the FID gap. Higher cross-noise retrieval accuracy
+also does not consistently translate into lower generation FID. These results show that
+effective pixel-space self-alignment need not rely on a momentum teacher or change the
+sampling architecture.

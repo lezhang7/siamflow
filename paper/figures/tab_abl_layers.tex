@@ -1,0 +1,26 @@
+\begin{table}[htbp]
+\centering\small
+\setlength{\tabcolsep}{10pt}\renewcommand{\arraystretch}{1.06}
+\caption{\textbf{Alignment depth.} One-based block indices, JiT-L/16, 600 epochs,
+online targets and Conv + LN + TS. $\Delta$FID is relative to $4\to18$;
+positive differences indicate higher FID.}
+\label{tab:abl_layers}
+\begin{tabular}{lcc}
+\toprule
+Student $\to$ teacher block & FID$\downarrow$ & $\Delta$FID\\
+\midrule
+\hlrow $4\to18$ (SiamFlow) & 2.13 & 0.00\\
+\grouphead{3}{l}{Student depth, teacher fixed at 18}\\
+$2\to18$ & 2.26 & +0.13\\
+$6\to18$ & 2.18 & +0.05\\
+$8\to18$ & 2.27 & +0.14\\
+$12\to18$ & 2.39 & +0.26\\
+\midrule
+\grouphead{3}{l}{Teacher depth, student fixed at 4}\\
+$4\to12$ & 2.25 & +0.12\\
+$4\to24$ & 2.28 & +0.15\\
+\midrule
+$4\to4$ (same-layer control) & 2.91 & +0.78\\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -1,0 +1,265 @@
+\begin{thebibliography}{37}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Bardes et~al.(2022)Bardes, Ponce, and LeCun]{bardes2022vicreg}
+Adrien Bardes, Jean Ponce, and Yann LeCun.
+\newblock {VICReg}: Variance-invariance-covariance regularization for
+  self-supervised learning.
+\newblock In \emph{International Conference on Learning Representations
+  (ICLR)}, 2022.
+
+\bibitem[Caron et~al.(2021)Caron, Touvron, Misra, J{\'e}gou, Mairal,
+  Bojanowski, and Joulin]{caron2021dino}
+Mathilde Caron, Hugo Touvron, Ishan Misra, Herv{\'e} J{\'e}gou, Julien Mairal,
+  Piotr Bojanowski, and Armand Joulin.
+\newblock Emerging properties in self-supervised vision transformers.
+\newblock In \emph{Proceedings of the IEEE/CVF International Conference on
+  Computer Vision}, 2021.
+
+\bibitem[Chefer et~al.(2026)Chefer, Esser, Lorenz, Podell, Raja, Tong,
+  Torralba, and Rombach]{selfflow2026}
+Hila Chefer, Patrick Esser, Dominik Lorenz, Dustin Podell, Vikash Raja, Vinh
+  Tong, Antonio Torralba, and Robin Rombach.
+\newblock Self-supervised flow matching for scalable multi-modal synthesis.
+\newblock \emph{Preprint}, 2026.
+\newblock \url{https://bfl.ai/research/self-flow}.
+
+\bibitem[Chen et~al.(2025)Chen, Ge, Zhang, Sun, and Luo]{pixelflow2025}
+Shoufa Chen, Chongjian Ge, Shilong Zhang, Peize Sun, and Ping Luo.
+\newblock {PixelFlow}: Pixel-space generative models with flow.
+\newblock \emph{arXiv preprint arXiv:2504.07963}, 2025.
+
+\bibitem[Chen \& He(2021)Chen and He]{chen2021simsiam}
+Xinlei Chen and Kaiming He.
+\newblock Exploring simple {Siamese} representation learning.
+\newblock In \emph{2021 IEEE/CVF Conference on Computer Vision and Pattern
+  Recognition (CVPR)}, pp.\  15745--15753. IEEE, 2021.
+
+\bibitem[Deng et~al.(2009)Deng, Dong, Socher, Li, Li, and
+  Fei-Fei]{deng2009imagenet}
+Jia Deng, Wei Dong, Richard Socher, Li-Jia Li, Kai Li, and Li~Fei-Fei.
+\newblock {ImageNet}: A large-scale hierarchical image database.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
+  and Pattern Recognition (CVPR)}, 2009.
+
+\bibitem[Ermolov et~al.(2021)Ermolov, Siarohin, Sangineto, and
+  Sebe]{ermolov2021wmse}
+Aleksandr Ermolov, Aliaksandr Siarohin, Enver Sangineto, and Nicu Sebe.
+\newblock Whitening for self-supervised representation learning.
+\newblock In \emph{International Conference on Machine Learning}, 2021.
+
+\bibitem[Grill et~al.(2020)Grill, Strub, Altch{\'e}, Tallec, Richemond,
+  Buchatskaya, Doersch, Pires, Guo, Azar, Piot, Kavukcuoglu, Munos, and
+  Valko]{grill2020byol}
+Jean-Bastien Grill, Florian Strub, Florent Altch{\'e}, Corentin Tallec,
+  Pierre~H. Richemond, Elena Buchatskaya, Carl Doersch, Bernardo~Avila Pires,
+  Zhaohan~Daniel Guo, Mohammad~Gheshlaghi Azar, Bilal Piot, Koray Kavukcuoglu,
+  R{\'e}mi Munos, and Michal Valko.
+\newblock Bootstrap your own latent: A new approach to self-supervised
+  learning.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2020.
+
+\bibitem[Halvagal et~al.(2023)Halvagal, Laborieux, and
+  Zenke]{halvagal2023implicit}
+Manu~Srinath Halvagal, Axel Laborieux, and Friedemann Zenke.
+\newblock Implicit variance regularization in non-contrastive {SSL}.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2023.
+
+\bibitem[He et~al.(2020)He, Fan, Wu, Xie, and Girshick]{he2020moco}
+Kaiming He, Haoqi Fan, Yuxin Wu, Saining Xie, and Ross Girshick.
+\newblock Momentum contrast for unsupervised visual representation learning.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
+  and Pattern Recognition (CVPR)}, pp.\  9729--9738, 2020.
+
+\bibitem[Heusel et~al.(2017)Heusel, Ramsauer, Unterthiner, Nessler, and
+  Hochreiter]{heusel2017fid}
+Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and Sepp
+  Hochreiter.
+\newblock {GANs} trained by a two time-scale update rule converge to a local
+  {Nash} equilibrium.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2017.
+
+\bibitem[Ho \& Salimans(2021)Ho and Salimans]{ho2022cfg}
+Jonathan Ho and Tim Salimans.
+\newblock Classifier-free diffusion guidance.
+\newblock In \emph{NeurIPS 2021 Workshop on Deep Generative Models and
+  Downstream Applications}, 2021.
+
+\bibitem[Jiang et~al.(2025)Jiang, Wang, Li, Zhang, Wang, Wei, Dai, Zhang, and
+  Wang]{sra2025}
+Dengyang Jiang, Mengmeng Wang, Liuzhuozheng Li, Lei Zhang, Haoyu Wang, Wei Wei,
+  Guang Dai, Yanning Zhang, and Jingdong Wang.
+\newblock No other representation component is needed: Diffusion transformers
+  can provide representation guidance by themselves.
+\newblock \emph{arXiv preprint arXiv:2505.02831}, 2025.
+
+\bibitem[Jiang et~al.(2026)Jiang, Wang, Yang, and Wang]{jiang2026sra}
+Dengyang Jiang, Mengmeng Wang, Harry Yang, and Jingdong Wang.
+\newblock From {SRA} to {Self-Flow}: Data augmentation or self-supervision?
+\newblock \emph{arXiv preprint arXiv:2607.02508}, 2026.
+
+\bibitem[Karras et~al.(2022)Karras, Aittala, Aila, and Laine]{karras2022edm}
+Tero Karras, Miika Aittala, Timo Aila, and Samuli Laine.
+\newblock Elucidating the design space of diffusion-based generative models.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2022.
+
+\bibitem[Kingma \& Ba(2014)Kingma and Ba]{kingma2014adam}
+Diederik~P. Kingma and Jimmy Ba.
+\newblock {Adam}: A method for stochastic optimization.
+\newblock \emph{arXiv preprint arXiv:1412.6980}, 2014.
+
+\bibitem[Lei et~al.(2025)Lei, Liu, Berner, Yu, Zheng, Wu, and Chu]{epg2025}
+Jiachen Lei, Keli Liu, Julius Berner, Haiming Yu, Hongkai Zheng, Jiahong Wu,
+  and Xiangxiang Chu.
+\newblock Advancing end-to-end pixel space generative modeling via
+  self-supervised pre-training.
+\newblock \emph{arXiv preprint arXiv:2510.12586}, 2025.
+
+\bibitem[Li \& He(2025)Li and He]{jit2025}
+Tianhong Li and Kaiming He.
+\newblock Back to basics: Let denoising generative models denoise.
+\newblock \emph{arXiv preprint arXiv:2511.13720}, 2025.
+
+\bibitem[Lipman et~al.(2023)Lipman, Chen, Ben-Hamu, Nickel, and
+  Le]{lipman2023fm}
+Yaron Lipman, Ricky T.~Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le.
+\newblock Flow matching for generative modeling.
+\newblock In \emph{International Conference on Learning Representations
+  (ICLR)}, 2023.
+
+\bibitem[Loshchilov \& Hutter(2017)Loshchilov and
+  Hutter]{loshchilov2017decoupled}
+Ilya Loshchilov and Frank Hutter.
+\newblock Decoupled weight decay regularization.
+\newblock \emph{arXiv preprint arXiv:1711.05101}, 2017.
+
+\bibitem[Ma et~al.(2024)Ma, Goldstein, Albergo, Boffi, Vanden-Eijnden, and
+  Xie]{ma2024sit}
+Nanye Ma, Mark Goldstein, Michael~S. Albergo, Nicholas~M. Boffi, Eric
+  Vanden-Eijnden, and Saining Xie.
+\newblock {SiT}: Exploring flow and diffusion-based generative models with
+  scalable interpolant transformers.
+\newblock In \emph{European Conference on Computer Vision (ECCV)}, 2024.
+
+\bibitem[Ning et~al.(2026)Ning, Li, Zhang, Liu, Blaschko, Salah, and
+  Ertugrul]{ning2026spectrum}
+Mang Ning, Mingxiao Li, Le~Zhang, Lanmiao Liu, Matthew~B. Blaschko, Albert~Ali
+  Salah, and Itir~Onal Ertugrul.
+\newblock Spectrum matching: a unified perspective for superior diffusability
+  in latent diffusion.
+\newblock \emph{arXiv preprint arXiv:2603.14645}, 2026.
+
+\bibitem[Oquab et~al.(2024)Oquab, Darcet, Moutakanni, Vo, Szafraniec, Khalidov,
+  Fernandez, Haziza, Massa, El-Nouby, Assran, Ballas, Galuba, Howes, Huang, Li,
+  Misra, Rabbat, Sharma, Synnaeve, Xu, Jegou, Mairal, Labatut, Joulin, and
+  Bojanowski]{oquab2024dinov2}
+Maxime Oquab, Timoth{\'e}e Darcet, Th{\'e}o Moutakanni, Huy Vo, Marc
+  Szafraniec, Vasil Khalidov, Pierre Fernandez, Daniel Haziza, Francisco Massa,
+  Alaaeldin El-Nouby, Mahmoud Assran, Nicolas Ballas, Wojciech Galuba, Russell
+  Howes, Po-Yao Huang, Shang-Wen Li, Ishan Misra, Michael Rabbat, Vasu Sharma,
+  Gabriel Synnaeve, Hu~Xu, Herv{\'e} Jegou, Julien Mairal, Patrick Labatut,
+  Armand Joulin, and Piotr Bojanowski.
+\newblock {DINOv2}: Learning robust visual features without supervision.
+\newblock \emph{Transactions on Machine Learning Research (TMLR)}, 2024.
+
+\bibitem[Peebles \& Xie(2023)Peebles and Xie]{peebles2023dit}
+William Peebles and Saining Xie.
+\newblock Scalable diffusion models with transformers.
+\newblock In \emph{Proceedings of the IEEE/CVF International Conference on
+  Computer Vision (ICCV)}, 2023.
+
+\bibitem[Richemond et~al.(2020)Richemond, Grill, Altch{\'e}, Tallec, Strub,
+  Brock, Smith, De, Pascanu, Piot, and Valko]{richemond2020byolnobn}
+Pierre~H. Richemond, Jean-Bastien Grill, Florent Altch{\'e}, Corentin Tallec,
+  Florian Strub, Andrew Brock, Samuel Smith, Soham De, Razvan Pascanu, Bilal
+  Piot, and Michal Valko.
+\newblock {BYOL} works even without batch statistics.
+\newblock In \emph{NeurIPS Workshop on Self-Supervised Learning}, 2020.
+\newblock arXiv:2010.10241.
+
+\bibitem[Salimans et~al.(2016)Salimans, Goodfellow, Zaremba, Cheung, Radford,
+  and Chen]{salimans2016improved}
+Tim Salimans, Ian Goodfellow, Wojciech Zaremba, Vicki Cheung, Alec Radford, and
+  Xi~Chen.
+\newblock Improved techniques for training {GANs}.
+\newblock In \emph{Advances in Neural Information Processing Systems},
+  volume~29, 2016.
+
+\bibitem[Shin et~al.(2026)Shin, Kim, and Shim]{pixelrepa2025}
+Jaeyo Shin, Jiwook Kim, and Hyunjung Shim.
+\newblock Representation alignment for just image transformers is not easier
+  than you think.
+\newblock \emph{arXiv preprint arXiv:2603.14366}, 2026.
+
+\bibitem[Singh et~al.(2026)Singh, Leng, Wu, Zheng, Zhang, Shechtman, and
+  Xie]{singh2025matters}
+Jaskirat Singh, Xingjian Leng, Zongze Wu, Liang Zheng, Richard Zhang, Eli
+  Shechtman, and Saining Xie.
+\newblock What matters for representation alignment: Global information or
+  spatial structure?
+\newblock In \emph{The Fourteenth International Conference on Learning
+  Representations}, 2026.
+
+\bibitem[Tian et~al.(2021)Tian, Chen, and Ganguli]{tian2021directpred}
+Yuandong Tian, Xinlei Chen, and Surya Ganguli.
+\newblock Understanding self-supervised learning dynamics without contrastive
+  pairs.
+\newblock In \emph{International Conference on Machine Learning}, 2021.
+
+\bibitem[Ulyanov et~al.(2016)Ulyanov, Vedaldi, and
+  Lempitsky]{ulyanov2016instancenorm}
+Dmitry Ulyanov, Andrea Vedaldi, and Victor Lempitsky.
+\newblock Instance normalization: The missing ingredient for fast stylization.
+\newblock \emph{arXiv preprint arXiv:1607.08022}, 2016.
+
+\bibitem[Wang et~al.(2025)Wang, Gao, Zhu, Huang, and Wang]{pixnerd2025}
+Shuai Wang, Ziteng Gao, Chenhui Zhu, Weilin Huang, and Limin Wang.
+\newblock {PixNerd}: Pixel neural field diffusion.
+\newblock \emph{arXiv preprint arXiv:2507.23268}, 2025.
+
+\bibitem[Wu et~al.(2018)Wu, Xiong, Yu, and Lin]{wu2018unsupervised}
+Zhirong Wu, Yuanjun Xiong, Stella~X. Yu, and Dahua Lin.
+\newblock Unsupervised feature learning via non-parametric instance
+  discrimination.
+\newblock In \emph{Proceedings of the IEEE Conference on Computer Vision and
+  Pattern Recognition}, pp.\  3733--3742, 2018.
+
+\bibitem[Wu et~al.(2025)]{wu2025simdino}
+Ziyang Wu et~al.
+\newblock Simplifying {DINO} via coding rate regularization.
+\newblock \emph{Preprint}, 2025.
+
+\bibitem[Yu et~al.(2025{\natexlab{a}})Yu, Kwak, Jang, Jeong, Huang, Shin, and
+  Xie]{yu2024repa}
+Sihyun Yu, Sangkyung Kwak, Huiwon Jang, Jongheon Jeong, Jonathan Huang, Jinwoo
+  Shin, and Saining Xie.
+\newblock Representation alignment for generation: Training diffusion
+  transformers is easier than you think.
+\newblock In \emph{International Conference on Learning Representations
+  (ICLR)}, 2025{\natexlab{a}}.
+
+\bibitem[Yu et~al.(2025{\natexlab{b}})Yu, Xiong, Nie, et~al.]{pixeldit2025}
+Yongsheng Yu, Wei Xiong, Weili Nie, et~al.
+\newblock {PixelDiT}: Pixel diffusion transformers for image generation.
+\newblock \emph{arXiv preprint arXiv:2511.20645}, 2025{\natexlab{b}}.
+
+\bibitem[Zbontar et~al.(2021)Zbontar, Jing, Misra, LeCun, and
+  Deny]{zbontar2021barlow}
+Jure Zbontar, Li~Jing, Ishan Misra, Yann LeCun, and St{\'e}phane Deny.
+\newblock Barlow twins: Self-supervised learning via redundancy reduction.
+\newblock In \emph{International Conference on Machine Learning}, 2021.
+
+\bibitem[Zhang et~al.(2026)Zhang, Mang, and Agrawal]{zhang2026rit}
+Le~Zhang, Ning Mang, and Aishwarya Agrawal.
+\newblock {RiT}: Vanilla diffusion transformers suffice in representation
+  space.
+\newblock \emph{arXiv preprint arXiv:2605.21981}, 2026.
+
+\end{thebibliography}

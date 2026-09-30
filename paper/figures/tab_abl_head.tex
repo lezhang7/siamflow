@@ -1,0 +1,28 @@
+\begin{wraptable}{R}{0.40\linewidth}
+\vspace{-10pt}
+\centering\footnotesize
+\setlength{\tabcolsep}{2pt}\renewcommand{\arraystretch}{0.94}
+\captionsetup{font=footnotesize,skip=3pt}
+\caption{\textbf{Online-teacher ablations.} JiT-L/16, 600 epochs; TS: token standardization.}
+\label{tab:abl_head}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lccc}
+\toprule
+Projector & TS & $\lambda_{\mathrm{var}}$ & FID$\downarrow$\\
+\midrule
+MLP & no & 0 & 2.45\\
+MLP & no & 1 & 2.18\\
+MLP & yes & 1 & 2.23\\
+\midrule
+Conv $3{\times}3$ & no & 1 & 2.25\\
+Conv $3{\times}3$ & yes & 0 & 2.15\\
+\hlrow Conv (SiamFlow) & yes & 1 & \best{2.13}\\
+\midrule
+\grouphead{3}{l}{SiamFlow with one training change} & \cellcolor{cGroup}\\
+\multicolumn{3}{l}{Shared noise draw for both views} & 2.15\\
+\multicolumn{3}{l}{Timestep-gap cap $0.2$} & 2.19\\
+\multicolumn{3}{l}{Predictor removed} & 2.24\\
+\bottomrule
+\end{tabular}}
+\vspace{-15pt}
+\end{wraptable}

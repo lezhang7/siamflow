@@ -1,0 +1,35 @@
+\section{Related work}
+\label{sec:related}
+
+\paragraph{Representation alignment.}
+REPA \citep{yu2024repa} aligns a diffusion transformer's intermediate features to a pretrained
+encoder and improves FID on DiT and SiT \citep{peebles2023dit,ma2024sit}. iREPA
+\citep{singh2025matters} attributes the gain to the spatial structure of the target features, which motivates examining spatial projectors in generative self-alignment. Spectrum Matching \citep{ning2026spectrum} relates latent diffusability to spectral structure and examines how target-feature spectral energy affects REPA. RiT \citep{zhang2026rit} generates directly in the
+feature space of a frozen DINOv2 encoder and maps the features to pixels with a pretrained decoder.
+PixelREPA \citep{pixelrepa2025} reports that REPA applied
+directly to JiT \citep{jit2025} degrades FID and repairs it with a shallow transformer adapter and a
+masked input. Self-alignment removes the external encoder: SRA \citep{sra2025} aligns a noisier view
+to a cleaner view of the same model, Self-Flow \citep{selfflow2026} adds a per-token dual-timestep
+mask, and \citet{jiang2026sra} extend the family. All three take the target from an EMA copy.
+
+\paragraph{Self-supervised learning and collapse prevention.}
+BYOL \citep{grill2020byol} uses a momentum encoder, while SimSiam \citep{chen2021simsiam}
+showed that a stop-gradient and a predictor suffice without it. \citet{tian2021directpred} analyze
+the predictor's role, and \citet{halvagal2023implicit} show that predictor and target together act
+as an implicit variance regularizer. Explicit alternatives include variance regularization in
+VICReg \citep{bardes2022vicreg}, the cross-correlation penalty of Barlow Twins
+\citep{zbontar2021barlow}, batch whitening in W-MSE \citep{ermolov2021wmse}, and centering and
+sharpening in DINO \citep{caron2021dino}, which \citet{wu2025simdino} replace with a coding-rate term.
+Token standardization is a form of affine-free instance normalization \citep{ulyanov2016instancenorm}.
+\citet{richemond2020byolnobn} keep BYOL's momentum encoder and change the
+normalization; our teacher comparisons keep the projector fixed and change the teacher.
+
+\paragraph{Pixel-space generation.}
+JiT, PixelFlow, PixNerd, EPG, and PixelDiT generate directly in pixel space
+\citep{jit2025,pixelflow2025,pixnerd2025,epg2025,pixeldit2025}.
+By learning directly from pixels, these models support end-to-end generative training without
+relying on a separately pretrained image tokenizer or its fixed latent space. This avoids
+inheriting the tokenizer's reconstruction errors and representational constraints, and offers
+a promising path for scaling generation directly with model capacity and data. These advantages
+motivate our study of self-alignment in pixel space. We use JiT to isolate teacher choice
+within matched training recipes; \Cref{tab:benchmarks} provides broader comparisons.

@@ -1,21 +1,14 @@
-# Byte-compiled / caches
 __pycache__/
 *.py[cod]
-*.so
-
-# Local data and run artifacts
+.venv/
+outputs/
+samples/
 data/
-imagenet/
-output/
-ckpts/
-freq_out/
 *.pth
-events.out.tfevents.*
-wandb/
-
-# Secrets — never commit
-.hf_token
-.wandb.yaml
-
-# OS cruft
+*.pt
 .DS_Store
+paper/*.aux
+paper/*.log
+paper/*.blg
+paper/*.out
+paper/main.pdf

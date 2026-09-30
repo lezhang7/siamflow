@@ -1,0 +1,27 @@
+% 左侧为 FID 曲线，右侧比较教师、方差正则和 token standardization 设置。
+\begin{figure}[t]
+\begin{minipage}[t]{0.5\linewidth}\vspace{0pt}
+\centering
+\includegraphics[width=0.68\linewidth]{figures/fig_unstable.pdf}
+\captionof{figure}{\textbf{FID without variance control.} MLP + LN, no TS or variance penalty. EMA stopped at epoch 497 (hollow marker).}
+\label{fig:unstable}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.47\linewidth}\vspace{0pt}
+\centering\footnotesize
+\setlength{\tabcolsep}{3.4pt}\renewcommand{\arraystretch}{1.08}
+\captionof{table}{\textbf{Teacher choice and head design.} JiT-L/16; shared projector. TS: token standardization. $^*$Stopped at epoch 497.}
+\label{tab:factorial}
+\begin{tabular}{lcccc}
+\toprule
+ & & & \multicolumn{2}{c}{FID$\downarrow$}\\
+\cmidrule(lr){4-5}
+Projector & TS & $\lambda_{\mathrm{var}}$ & Online & EMA\\
+\midrule
+MLP & no & 0 & 2.45 & \best{2.29}\rlap{$^{*}$}\\
+MLP & no & 1 & \best{2.18} & 2.27\\
+MLP & yes & 1 & \best{2.23} & 2.37\\
+\hlrow Conv $3{\times}3$ & yes & 1 & \best{2.13} & 2.33\\
+\bottomrule
+\end{tabular}
+\end{minipage}
+\end{figure}

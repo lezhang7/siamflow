@@ -1,0 +1,62 @@
+\section{Examining the role of the EMA teacher}
+\label{sec:experiments}
+The preceding experiments establish the effectiveness of online alignment. Here we examine
+how variance regularization and EMA decay affect the teacher comparison, and whether
+better cross-noise retrieval accompanies better generation.
+
+\subsection{Improving online alignment with variance regularization}
+\label{sec:exp:unstable}
+\input{figures/float_unstable_factorial}
+\textbf{Without variance control, online alignment can become unstable during training.}
+With the MLP + LN projector and neither variance regularization nor token standardization,
+FID fluctuates sharply instead of improving steadily (\Cref{fig:unstable}). The EMA teacher
+produces a smoother trajectory under the same settings. This comparison changes only the
+teacher backbone from online to EMA weights; the projector remains shared between student
+and teacher.
+
+\textbf{Variance regularization improves online alignment enough to outperform the
+corresponding EMA model.} Adding the penalty lowers online FID from $2.45$ to $2.18$,
+compared with $2.27$ for EMA under the same regularized configuration
+(\Cref{tab:factorial}). With token standardization added, online also achieves lower FID
+($2.23$ versus $2.37$). In this MLP configuration, EMA achieves lower FID without the
+variance penalty, whereas online achieves lower FID with it. Our SRA adaptation also
+favors online targets without this penalty (\Cref{sec:exp:sra}), so variance regularization
+alone does not determine which teacher achieves lower FID.
+
+\subsection{Does a faster EMA teacher close the FID gap?}
+\label{sec:exp:target_diff}
+\input{figures/tab_ema_decay_main}
+An EMA teacher averages past backbone weights and therefore follows the current network
+with a delay. Could this delay explain its higher FID? We test a faster EMA update by
+reducing the decay from $0.9999$ to $0.99$, shortening the approximate averaging window
+from $10{,}000$ to $100$ steps while keeping the remaining SiamFlow settings fixed.
+
+We first check whether the faster EMA produces targets closer to the online network.
+At saved checkpoints of each EMA run, we compute both target sources on the same inputs
+while holding the student and shared projector fixed. We measure the angle between the
+projected, standardized targets and the relative change in the alignment gradient for
+student blocks 1--4. The gradient change is
+$\lVert g_{\mathrm{online}}-g_{\mathrm{EMA}}\rVert/\lVert g_{\mathrm{EMA}}\rVert$;
+\Cref{app:cond_exp} gives the measurement details.
+
+\textbf{Reducing EMA decay to $0.99$ narrows the target and gradient differences, but its
+FID remains above the online teacher's.} FID changes from $2.33$ to $2.29$, compared with
+$2.13$ for online targets (\Cref{tab:ema_decay_main}). The shorter averaging window brings
+the teacher closer to the current network without closing the generation-quality gap.
+
+\subsection{Better SSL-style retrieval does not imply better generation}
+\label{sec:diagnostics}
+\input{figures/wrap_retrieval}
+Inspired by instance discrimination \citep{wu2018unsupervised}, we use cross-noise retrieval
+to measure image-identity preservation and ask whether higher accuracy accompanies better generation. Retrieval matches independently noised
+views of $1{,}024$ images using pooled backbone features; Recall@1 measures how often the
+top match is the same image. We compare online- and EMA-trained models at five checkpoints
+from $100$ to $500$, both evaluated with sampling-EMA weights.
+
+\textbf{EMA-trained models retrieve better, while online-trained models generate better.}
+Across blocks $4,12,18,24$ and the five checkpoints, EMA has higher Recall@1 in $19/20$
+comparisons, whereas online has lower FID at all five checkpoints (\Cref{fig:retrieval}).
+Mean subtraction preserves the $19/20$ result; with class conditioning at checkpoint $500$,
+EMA also has higher Recall@1 at all four depths. Thus, cross-noise retrieval accuracy is
+not a reliable proxy for generation FID in these comparisons. Protocols and full control
+results are in \Cref{app:matched_quality}.

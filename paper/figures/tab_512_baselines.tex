@@ -1,0 +1,15 @@
+\begin{table}[htbp]
+\centering\footnotesize
+\setlength{\tabcolsep}{2.5pt}\renewcommand{\arraystretch}{1.0}
+\caption{\textbf{ImageNet $512\times512$.} 600 epochs; L/32 rows differ only in alignment.}
+\label{tab:512_baselines}
+\begin{tabular}{llrr}
+\toprule
+Model & Alignment & FID$\downarrow$ & IS$\uparrow$\\
+\midrule
+Baseline JiT-B/32 & none & 4.13 & 269.0\\
+Baseline JiT-L/32 & none & 2.67 & 299.1\\
+SiamFlow-L/32 & online teacher & 2.46 & 309.1\\
+\bottomrule
+\end{tabular}
+\end{table}
