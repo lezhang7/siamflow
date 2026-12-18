@@ -1,4 +1,4 @@
-"""Minimal ImageNet trainer for the three main JiT-L/16 recipes."""
+"""ImageNet trainer for SiamFlow, its matched EMA control, SRA and Self-Flow."""
 import argparse
 import copy
 import json
@@ -15,7 +15,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler
 from torchvision import datasets, transforms
 
-from denoiser import Denoiser, update_ema
+from denoiser import Denoiser, resolve_teacher, update_ema
 from model_jit import build_jit
 from util.crop import center_crop_arr
 
@@ -23,8 +23,10 @@ from util.crop import center_crop_arr
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--method', choices=['siamflow', 'sra', 'selfflow'], required=True)
+    p.add_argument('--teacher', choices=['online', 'ema'],
+                   help='Alignment backbone: SiamFlow defaults to online, SRA to ema; Self-Flow requires ema')
     p.add_argument('--data-path', type=Path, required=True, help='ImageNet root containing train/<class>/*.JPEG')
-    p.add_argument('--output-dir', type=Path, required=True)
+    p.add_argument('--output-dir', type=Path, help='Defaults to a separate directory per recipe under outputs/')
     p.add_argument('--batch-size', type=int, default=128, help='Per-GPU batch size')
     p.add_argument('--epochs', type=int, default=600)
     p.add_argument('--warmup-epochs', type=int, default=5)
@@ -36,7 +38,17 @@ def arguments():
     p.add_argument('--resume', type=Path, help='Resume a checkpoint produced by this release')
     p.add_argument('--grad-checkpointing', action='store_true', help='Reduce activation memory')
     p.add_argument('--compile', action='store_true', help='Compile transformer block forwards')
-    return p.parse_args()
+    args = p.parse_args()
+    try:
+        args.teacher = resolve_teacher(args.method, args.teacher)
+    except ValueError as error:
+        p.error(str(error))
+    if args.output_dir is None:
+        name = args.method
+        if args.teacher != resolve_teacher(args.method):
+            name += '_' + args.teacher
+        args.output_dir = Path('outputs') / name
+    return args
 
 
 def main(args):
@@ -66,7 +78,7 @@ def main(args):
     if not len(loader):
         raise ValueError('No complete training batch; check data path and batch size')
     net = build_jit(grad_checkpointing=args.grad_checkpointing)
-    model = Denoiser(net, args.method).to(device)
+    model = Denoiser(net, args.method, args.teacher).to(device)
     lr = args.blr * args.batch_size * world / 256
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                                  lr=lr, betas=(.9, .95), weight_decay=0.)
@@ -76,6 +88,9 @@ def main(args):
         saved = torch.load(args.resume, map_location='cpu', weights_only=True)
         if saved['config']['method'] != args.method:
             raise ValueError('Checkpoint method does not match --method')
+        saved_teacher = resolve_teacher(args.method, saved['config'].get('teacher'))
+        if saved_teacher != args.teacher:
+            raise ValueError(f'Checkpoint uses {saved_teacher} targets, but --teacher is {args.teacher}')
         model.load_state_dict(saved['model'])
         optimizer.load_state_dict(saved['optimizer'])
         start_epoch = saved['epoch'] + 1
@@ -97,7 +112,8 @@ def main(args):
                     block.forward = torch.compile(block.forward)
                 backbone.final_layer.forward = torch.compile(backbone.final_layer.forward)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    config.update(model='JiT-L/16', image_size=256, classes=1000, global_batch=args.batch_size * world, lr=lr)
+    config.update(model='JiT-L/16', image_size=256, classes=1000, global_batch=args.batch_size * world, lr=lr,
+                  teacher_decay=model.teacher_decay if model.teacher_net is not None else None)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if rank == 0:
         (args.output_dir / 'config.json').write_text(json.dumps(config, indent=2) + '\n')

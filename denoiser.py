@@ -1,4 +1,4 @@
-"""Three fixed training recipes, extracted from the paper's PyTorch implementation."""
+"""JiT training objectives with online or EMA alignment targets."""
 import copy
 import torch
 from torch import nn
@@ -6,11 +6,20 @@ from torch.nn import functional as F
 from alignment import AlignmentHead, alignment_loss, variance_loss
 
 
+def resolve_teacher(method, teacher=None):
+    if method not in ('siamflow', 'sra', 'selfflow'):
+        raise ValueError(f'Unknown method: {method}')
+    if teacher is None:
+        return 'online' if method == 'siamflow' else 'ema'
+    if teacher not in ('online', 'ema') or (method == 'selfflow' and teacher != 'ema'):
+        raise ValueError(f'Unsupported teacher {teacher} for {method}')
+    return teacher
+
+
 class Denoiser(nn.Module):
-    def __init__(self, net, method='siamflow'):
+    def __init__(self, net, method='siamflow', teacher=None):
         super().__init__()
-        if method not in ('siamflow', 'sra', 'selfflow'):
-            raise ValueError(f'Unknown method: {method}')
+        teacher = resolve_teacher(method, teacher)
         self.net = net
         self.method = method
         self.teacher_decay = .9999
@@ -28,7 +37,7 @@ class Denoiser(nn.Module):
             self.head = AlignmentHead(width, net.input_size // net.patch_size,
                                       conv=method == 'siamflow', standardize=method == 'siamflow')
             self.alignment_weight = .5 if method == 'siamflow' else .2
-        self.teacher_net = copy.deepcopy(net).requires_grad_(False) if method != 'siamflow' else None
+        self.teacher_net = copy.deepcopy(net).requires_grad_(False) if teacher == 'ema' else None
 
     def sample_t(self, batch, device):
         return (torch.randn(batch, device=device) * .8 - .8).sigmoid()
